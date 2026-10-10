@@ -73,49 +73,105 @@ def test_polygon_cut_and_store(client, small_photo_png):
 # ---------------------------------------------------------------- color analysis
 
 def _analyze(client, files=None, **form):
+    """The pre-v2 form post, which still analyzes right away."""
     data = {"k": "3", "L_thresh": "30", "C_thresh": "0.1", "ab_step": "1.0", "shrink_img": "1"}
     data.update({k: str(v) for k, v in form.items()})
     return client.post("/color_analyze", files=files, data=data, follow_redirects=False)
 
 
+def _result_pcts(html):
+    return [float(x) for x in re.findall(r'<span class="pct">([\d.]+)%</span>', html)]
+
+
 def test_color_pages(client):
-    r = client.get("/color_analysis")
-    assert r.status_code == 200 and "ref_image" in r.text
-    assert client.post("/color_restore_defaults").status_code == 200
+    r = client.get("/color")
+    assert r.status_code == 200 and "dropzone" in r.text
+    # pre-v2 URLs redirect to the new pages
+    r = client.get("/color_analysis", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/color"
+    r = client.post("/color_restore_defaults", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/color"
     r = client.get("/color_results/does-not-exist")
-    assert r.status_code == 200 and "Expired" in r.text
+    assert r.status_code == 410 and "expired" in r.text
+    assert client.get("/color/check/does-not-exist").status_code == 410
 
 
 def test_color_analysis_flow(client, small_photo_png):
+    """Upload -> detect -> suggest k -> analyze -> results, through the JSON API."""
+    up = client.post("/api/v1/uploads", files={"file": ("photo.png", small_photo_png, "image/png")}).json()
+    assert up["width"] == 240 and up["height"] == 180 and not up["has_alpha"]
+    assert client.get(f"/color/check/{up['id']}").status_code == 200
+    prev = client.get(up["preview_url"])
+    assert prev.status_code == 200 and prev.headers["content-type"] == "image/jpeg"
+    det = client.post(f"/api/v1/uploads/{up['id']}/detect", json={}).json()
+    assert det["outline"]["mode"] == "auto" and det["outline"]["polygons"]
+    assert det["outline"]["detection"]["confidence"] in ("high", "medium")
+    sk = client.get(f"/api/v1/uploads/{up['id']}/suggest-k").json()
+    assert 2 <= sk["k"] <= 10 and len(sk["curve"]) == 9
+    mask = _decode_png(client.get(f"/api/v1/uploads/{up['id']}/mask.png").content)
+    assert 0.2 < (mask > 0).mean() < 0.7
+    r = client.post("/api/v1/analyses", json={"upload_id": up["id"], "params": {"k": 3}}).json()
+    page = client.get(r["url"])
+    assert page.status_code == 200 and "C1" in page.text and "C3" in page.text
+    data = client.get(f"/api/v1/analyses/{r['id']}").json()
+    assert len(data["clusters"]) == 3 and abs(sum(c["percent"] for c in data["clusters"]) - 100) < 1e-6
+    assert data["outline"]["mode"] == "auto" and data["shape"]["area_px"] > 0
+    assert data["object_pixels"] < 240 * 180
+    assert all(c["name"] and c["munsell"] for c in data["clusters"])
+    # the whole image instead of the outline
+    client.put(f"/api/v1/uploads/{up['id']}/outline", json={"mode": "none"})
+    whole = client.post("/api/v1/analyses", json={"upload_id": up["id"], "params": {"k": 3}}).json()
+    assert client.get(f"/api/v1/analyses/{whole['id']}").json()["object_pixels"] == 240 * 180
+    # an edited outline
+    poly = [[20, 20], [200, 20], [200, 150], [20, 150]]
+    o = client.put(f"/api/v1/uploads/{up['id']}/outline", json={"mode": "polygons", "polygons": [poly]}).json()
+    assert o["outline"]["mode"] == "polygons"
+    own = client.post("/api/v1/analyses", json={"upload_id": up["id"], "params": {"k": 3}}).json()
+    assert client.get(f"/api/v1/analyses/{own['id']}").json()["object_pixels"] == 181 * 131  # boundary included
+    bad = client.post("/api/v1/analyses", json={"upload_id": up["id"], "params": {"k": 0}})
+    assert bad.status_code == 400 and "between 1 and" in bad.json()["message"]
+
+
+def test_legacy_color_form_still_works(client, small_photo_png):
     r = _analyze(client, files={"ref_image": ("photo.png", small_photo_png, "image/png")})
     assert r.status_code == 303
     loc = r.headers["location"]
-    assert loc.startswith("/color_results/")
-    bid = loc.rsplit("/", 1)[1]
+    assert loc.startswith("/color/results/")
+    aid = loc.rsplit("/", 1)[1]
     page = client.get(loc)
     assert page.status_code == 200
-    assert "C1" in page.text and "C3" in page.text
-    pcts = [float(x) for x in re.findall(r"</strong>: ([\d.]+)%", page.text)]
+    pcts = _result_pcts(page.text)
     assert len(pcts) == 3 and abs(sum(pcts) - 100) < 0.5
-
-    r = client.post("/color_visualize", data={"bundle_id": bid, "cluster": "C1"}, follow_redirects=False)
+    assert client.get(f"/color_results/{aid}", follow_redirects=False).headers["location"] == loc
+    r = client.post("/color_visualize", data={"bundle_id": aid, "cluster": "C1"}, follow_redirects=False)
     assert r.status_code == 303
-    r = client.post("/color_restart", data={"bundle_id": bid})
-    assert r.status_code == 200
+    r = client.post("/color_restart", data={"bundle_id": aid}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/color/check/")
 
 
 def test_color_analysis_from_cut(client, small_photo_png):
     fname = client.post("/api/process_cut_and_store", files={"image": ("img.png", small_photo_png, "image/png")},
                         data={"meta": json.dumps({"polygons": [SQUARE]})}).json()["filename"]
-    r = client.get(f"/color_analysis?preprocessed={fname}")
-    assert r.status_code == 200 and fname in r.text
+    r = client.get(f"/color_analysis?preprocessed={fname}", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/color/check/")
+    uid = r.headers["location"].rsplit("/", 1)[1]
+    info = client.get(f"/api/v1/uploads/{uid}").json()
+    assert info["has_alpha"] and info["outline"]["mode"] == "alpha"
     r = _analyze(client, preprocessed_file=fname)
-    assert r.status_code == 303 and r.headers["location"].startswith("/color_results/")
+    assert r.status_code == 303 and r.headers["location"].startswith("/color/results/")
+    aid = r.headers["location"].rsplit("/", 1)[1]
+    assert client.get(f"/api/v1/analyses/{aid}").json()["total"] == 181 * 131
 
 
 def test_color_analysis_without_image(client):
     r = _analyze(client)
-    assert r.status_code == 200 and "No valid image" in r.text
+    assert r.status_code == 400 and "No valid image" in r.text
+
+
+def test_upload_errors(client):
+    r = client.post("/api/v1/uploads", files={"file": ("x.jpg", b"not an image", "image/jpeg")})
+    assert r.status_code == 400 and "not an image" in r.json()["message"]
+    assert client.get("/api/v1/uploads/nope").status_code == 410
 
 
 # ---------------------------------------------------------------- annotator
@@ -202,12 +258,12 @@ def test_mesh_flow(client):
 
     r = _analyze(client, preprocessed_file=fname, k=2)
     assert r.status_code == 303
-    loc = r.headers["location"]
-    bid = loc.rsplit("/", 1)[1]
-    page = client.get(loc).text
-    assert "3D Mesh" in page and "m²" in page
+    aid = r.headers["location"].rsplit("/", 1)[1]
+    data = client.get(f"/api/v1/analyses/{aid}").json()
+    assert data["mesh"]["area"] > 0
+    assert abs(sum(c["area_mesh"] for c in data["clusters"]) - data["mesh"]["area"]) < 1e-6
 
-    r = client.post("/api/export_mesh_result", data={"bundle_id": bid}, follow_redirects=False)
+    r = client.post("/api/export_mesh_result", data={"bundle_id": aid}, follow_redirects=False)
     assert r.status_code == 303
     viewer = client.get(r.headers["location"])
     assert viewer.status_code == 200 and "OBJLoader" in viewer.text

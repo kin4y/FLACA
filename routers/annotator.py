@@ -16,6 +16,7 @@ from flaca.io import ImageLoadError, encode_jpeg, encode_png, open_image
 from flaca.params import ColorParams, ParamError
 from flaca.report import annotator_pdf
 from flaca.sessions import SessionExpired
+from flaca.shape import detect_object
 from hosting import SESSIONS, cpu_slot
 
 router = APIRouter(prefix="/annotator")
@@ -303,14 +304,14 @@ HTML_TEMPLATE = """
             const list = document.getElementById('layer-list'); list.innerHTML = '<h6 class="text-secondary mt-3">SAVED CATEGORIES</h6>';
             for (const [name, data] of Object.entries(layers)) {
                 const item = el('div', 'layer-item');
-                const head = el('div', 'layer-header'); head.append(el('span', '', name), el('span', 'badge bg-primary', data.total_pct.toFixed(2) + '%'));
+                const head = el('div', 'layer-header'); head.append(el('span', '', name), el('span', 'badge bg-primary', (data.object_pct !== null && data.object_pct !== undefined ? data.object_pct.toFixed(2) + '% of object · ' : '') + data.total_pct.toFixed(2) + '% of image'));
                 const subs = el('div', 'sub-list d-none'); head.onclick = () => subs.classList.toggle('d-none');
                 data.subs.forEach((s, i) => {
                     const row = el('div', 'sub-item');
                     const cb = el('input'); cb.type = 'checkbox'; cb.checked = s.active; cb.onchange = () => toggleSub(name, i);
                     const sw = el('div'); sw.style.cssText = `background:${s.hex}; width:12px; height:12px;`;
                     const inp = el('input', 'sub-name-input'); inp.value = s.label || s.hex; inp.onchange = () => renameSub(name, i, inp.value);
-                    row.append(cb, sw, inp, el('span', 'ms-auto', s.pct.toFixed(2) + '%')); subs.append(row);
+                    row.append(cb, sw, inp, el('span', 'ms-auto', (s.pct_object !== null && s.pct_object !== undefined ? s.pct_object.toFixed(2) + '% obj · ' : '') + s.pct.toFixed(2) + '%')); subs.append(row);
                 });
                 const img = el('img', 'mt-2 w-100 rounded'); img.src = 'data:image/png;base64,' + data.mask; subs.append(img);
                 item.append(head, subs); list.appendChild(item);
@@ -410,9 +411,20 @@ def to_b64_png(arr):
     return base64.b64encode(encode_png(arr)).decode()
 
 
-def sub_meta(s):
-    return {"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'],
-            "params": s['params']}
+def object_pct(sess, mask):
+    """Share of the detected object covered by `mask` (None without an object)."""
+    obj = sess.get('object_mask')
+    if obj is None or not obj.any():
+        return None
+    return float((mask & obj).sum() / obj.sum() * 100)
+
+
+def sub_meta(s, sess=None):
+    out = {"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'],
+           "params": s['params']}
+    if sess is not None:
+        out["pct_object"] = object_pct(sess, s['mask'])
+    return out
 
 
 def ui_layers(sess):
@@ -422,15 +434,33 @@ def ui_layers(sess):
         comp = composite(layer)
         if comp is None:
             comp = np.zeros(shape, bool)
-        out[name] = {"total_pct": float(comp.mean() * 100), "mask": to_b64_png((comp * 255).astype(np.uint8)),
-                     "subs": [sub_meta(s) for s in layer['subs']]}
+        out[name] = {"total_pct": float(comp.mean() * 100), "object_pct": object_pct(sess, comp),
+                     "mask": to_b64_png((comp * 255).astype(np.uint8)),
+                     "subs": [sub_meta(s, sess) for s in layer['subs']]}
     return out
 
 
+def find_object(arr):
+    """The object's mask for object-relative percentages (None if no separate object is found)."""
+    det = detect_object(arr)
+    if det.method == "none" or det.coverage > 0.97:
+        return None, det
+    return det.full_mask((arr.shape[1], arr.shape[0]), rgb=arr), det
+
+
 def new_session(arr, layers=None, adjs=None, clusters=None):
+    with cpu_slot():
+        obj, det = find_object(arr)
     return SESSIONS.new("annotator", raw_orig=arr, raw_adj=arr, cache=AdjustCache(arr), layers=layers or {},
                         adjs=adjs or {}, clusters=clusters or [], last_mask=None, last_hex="#3498db",
-                        last_tol=10, last_weights=(1.0, 1.0, 1.0))
+                        last_tol=10, last_weights=(1.0, 1.0, 1.0), object_mask=obj, detection=det)
+
+
+def object_info(sess):
+    obj = sess.get('object_mask')
+    det = sess.get('detection')
+    return {"found": obj is not None, "percent_of_image": float(obj.mean() * 100) if obj is not None else None,
+            "message": det.message if det is not None else ""}
 
 
 @router.get("", response_class=HTMLResponse)
@@ -445,7 +475,7 @@ def upload(file: UploadFile = File(...)):
     except ImageLoadError as e:
         return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     sess = new_session(arr)
-    return {"sid": sess.id, "image": to_b64_jpg(arr)}
+    return {"sid": sess.id, "image": to_b64_jpg(arr), "object": object_info(sess)}
 
 
 @router.post("/process")
@@ -542,8 +572,9 @@ def report_data(sid: str = ""):
         if comp is not None:
             iso[comp] = adj[comp]
         layers.append({"name": name, "total_pct": float(comp.mean() * 100) if comp is not None else 0.0,
+                       "object_pct": object_pct(sess, comp) if comp is not None else None,
                        "image": to_b64_jpg(iso),
-                       "subs": [{k: v for k, v in sub_meta(s).items() if k != "active"}
+                       "subs": [{k: v for k, v in sub_meta(s, sess).items() if k != "active"}
                                 for s in data['subs'] if s['active']]})
     return {"original": to_b64_jpg(sess['raw_orig']), "adjusted": to_b64_jpg(adj), "adjs": sess['adjs'],
             "layers": layers}
@@ -586,4 +617,4 @@ def import_project(data: dict):
         raise AnnotatorError("This file is not a valid FLACA project.")
     sess = new_session(arr, layers, data.get('adjs', {}), data.get('clusters', []))
     return {"sid": sess.id, "image": to_b64_jpg(arr), "layers": ui_layers(sess), "clusters": sess["clusters"],
-            "adjs": sess['adjs']}
+            "adjs": sess['adjs'], "object": object_info(sess)}

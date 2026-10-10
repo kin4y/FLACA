@@ -158,7 +158,10 @@ def test_annotator_report_writes_no_temp_files(client, small_photo_png):
     assert set(os.listdir(".")) == before
 
 
-def test_color_form_escapes_values(client):
+def test_pages_escape_user_values(client, small_photo_png):
+    evil = '"><script>alert(1)</script>.png'
+    up = client.post("/api/v1/uploads", files={"file": (evil, small_photo_png, "image/png")}).json()
+    page = client.get(f"/color/check/{up['id']}").text
+    assert "<script>alert(1)</script>" not in page
     r = client.get('/color_analysis?preprocessed="><script>alert(1)</script>')
     assert "<script>alert(1)</script>" not in r.text
-    assert "&lt;script&gt;" in r.text

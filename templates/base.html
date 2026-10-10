@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}FLACA{% endblock %} · FLACA</title>
+  <script>
+    // Theme and easy/advanced mode before the first paint (no flash)
+    (function () {
+      try {
+        var t = localStorage.getItem('flaca-theme');
+        if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+        if (localStorage.getItem('flaca-advanced') === '1') document.documentElement.classList.add('advanced');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/flaca.css?v={{ asset_version }}">
+  <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <a class="sr-only" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="/" aria-label="FLACA home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path fill="var(--primary)" d="M12 3h8v2h-1v3.2c3.7 1.4 6 5 6 9.3 0 5.6-4 10.5-9 10.5s-9-4.9-9-10.5c0-4.3 2.3-7.9 6-9.3V5h-1z"/><path fill="var(--surface)" opacity=".85" d="M9.6 16.5h12.8a7.6 7.6 0 0 1-.5 2.6H10.1a7.6 7.6 0 0 1-.5-2.6z"/></svg>
+        <span>FLACA</span>
+      </a>
+      <nav class="nav" aria-label="Tools">
+        <a href="/color" {% if active == 'color' %}aria-current="page"{% endif %}>Measure colors</a>
+        <a href="/annotate" {% if active == 'annotate' %}aria-current="page"{% endif %}>Mark colors</a>
+        <a href="/cut" {% if active == 'cut' %}aria-current="page"{% endif %}>Cut out</a>
+        {% if enable_mesh %}<a href="/mesh" {% if active == 'mesh' %}aria-current="page"{% endif %}>3D model</a>{% endif %}
+      </nav>
+      <div class="header-tools">
+        <label class="switch" title="Show the expert settings and technical names">
+          <input type="checkbox" id="advanced-switch"> Advanced
+        </label>
+        <button class="btn ghost small" id="theme-toggle" type="button">Theme: auto</button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    {% block main %}{% endblock %}
+  </main>
+  <footer class="site-footer">{{ version }} · Built for El Tajín, Veracruz</footer>
+  <script type="module" src="/static/js/app.js?v={{ asset_version }}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

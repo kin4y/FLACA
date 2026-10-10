@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% block title %}Results{% endblock %}
+{% block main %}
+<ol class="steps" aria-label="Steps">
+  <li class="done"><span class="num">1</span> Upload</li>
+  <li class="done"><span class="num">2</span> Check the outline</li>
+  <li class="current"><span class="num">3</span> Results</li>
+</ol>
+<div class="page-head">
+  <div>
+    <h1>Colors of the object</h1>
+    <p>Click a color to see where it is. Percentages are shares of the measured area.</p>
+  </div>
+  <div class="row">
+    {% if upload_id %}<a class="btn" href="/color/check/{{ upload_id }}?from={{ aid }}">Change settings and re-run</a>{% endif %}
+    <a class="btn ghost" href="/color">New image</a>
+  </div>
+</div>
+
+{% for n in notes %}<div class="notice warn" style="margin-bottom: 1rem">{{ n }}</div>{% endfor %}
+{% if changed %}<div class="notice" style="margin-bottom: 1rem">Optional extras were on: {{ changed | join(", ") }}. These change the percentages compared to the plain method.</div>{% endif %}
+
+<div class="grid-results">
+  <div class="stack">
+    <section class="card" aria-label="Image views">
+      <div class="stage-bar">
+        <div class="segmented" role="group" aria-label="View">
+          <button type="button" data-view="original">Photo</button>
+          <button type="button" data-view="highlight" aria-pressed="true">Highlight</button>
+          <button type="button" data-view="isolate">Isolate</button>
+          <button type="button" data-view="outline">Outlines</button>
+          <button type="button" data-view="map">Color map</button>
+        </div>
+        <div class="row">
+          <div class="segmented" role="group" aria-label="Grouping" id="grouping" hidden>
+            <button type="button" data-grouping="color" aria-pressed="true">Colors</button>
+            <button type="button" data-grouping="texture">Textures</button>
+          </div>
+          <button class="btn small" type="button" id="view-all">Show all</button>
+        </div>
+      </div>
+      <div class="stage" id="stage"><canvas id="view-canvas" aria-label="Photo with the selected color highlighted"></canvas><div class="tip" id="hover-tip" hidden></div></div>
+      <div class="row small muted" style="margin-top: 0.5rem; justify-content: space-between">
+        <span id="view-status">Loading…</span>
+        <span id="excluded-legend" hidden><span class="legend-hatch" aria-hidden="true"></span> not measured</span>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="charts-h">
+      <div class="card-title"><h2 id="charts-h">Charts</h2>
+        <a class="btn small adv" href="/api/v1/analyses/{{ aid }}/charts/panels.png" download>Classic plot (PNG)</a></div>
+      <div class="charts">
+        <figure class="chart-card"><figcaption><span>Share of each color</span><span class="row">
+          <span class="segmented" role="group" aria-label="Chart type"><button type="button" data-share="pie" aria-pressed="true">Pie</button><button type="button" data-share="bars">Bars</button></span>
+          <button class="btn small" type="button" data-download="chart-share" title="Download as PNG">PNG</button></span></figcaption>
+          <div id="chart-share"></div></figure>
+        <figure class="chart-card"><figcaption><span>Color plane (a*, b*)</span>
+          <button class="btn small" type="button" data-download="chart-ab" title="Download as PNG">PNG</button></figcaption>
+          <div id="chart-ab"></div></figure>
+        <figure class="chart-card"><figcaption><span>Dark and grey colors (L*, C)</span>
+          <button class="btn small" type="button" data-download="chart-achro" title="Download as PNG">PNG</button></figcaption>
+          <div id="chart-achro"></div></figure>
+      </div>
+    </section>
+
+    <section class="card adv" aria-labelledby="regions-h" id="regions-card">
+      <h2 id="regions-h">Where each color sits</h2>
+      <p class="small muted">Measured on the color map shown above. Patches smaller than 0.005 % of the area count as specks. Spread: about 1 = spread over the whole object, small = concentrated in one place.</p>
+      <div class="table-wrap"><table class="data" id="regions-table"></table></div>
+    </section>
+
+    <section class="card" id="texture-card" hidden aria-labelledby="texture-h">
+      <h2 id="texture-h">Texture groups</h2>
+      <p class="small muted">Groups of similar surface texture, numbered from smoothest to roughest. The table shows how much of each color lies in each texture group.</p>
+      <div class="table-wrap"><table class="data" id="texture-table"></table></div>
+    </section>
+  </div>
+
+  <div class="stack">
+    <section class="card" aria-labelledby="colors-h">
+      <div class="card-title"><h2 id="colors-h">Colors</h2><span class="small muted" id="area-unit"></span></div>
+      <ul class="clusters" id="cluster-list">
+        {% for c in clusters %}
+        <li class="cluster" data-index="{{ c.index }}" tabindex="0">
+          <span></span>
+          <span class="swatch" style="background: {{ c.hex }}"></span>
+          <span><span class="name">{{ c.name or c.label }}</span><span class="sub">{{ c.label }}{% if c.munsell %} · {{ c.munsell }}{% endif %}</span></span>
+          <span class="pct">{{ "%.1f" | format(c.percent) }}%</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section class="card" id="mesh-card" hidden aria-labelledby="mesh-h">
+      <h2 id="mesh-h">3D model</h2>
+      <p class="small" id="mesh-text"></p>
+      <form action="/api/export_mesh_result" method="post"><input type="hidden" name="bundle_id" value="{{ aid }}">
+        <button class="btn primary block" type="submit">View the colors on the 3D model</button></form>
+    </section>
+
+    <section class="card" id="shape-card" hidden aria-labelledby="shape-h">
+      <h2 id="shape-h">Shape</h2>
+      <dl class="kv" id="shape-list"></dl>
+      <p class="small muted" id="shape-scale" style="margin-top: 0.6rem"></p>
+    </section>
+
+    <section class="card" aria-labelledby="area-h">
+      <h2 id="area-h">Measured area</h2>
+      <dl class="kv" id="area-list"></dl>
+    </section>
+
+    <section class="card" aria-labelledby="dl-h">
+      <h2 id="dl-h">Download</h2>
+      <div class="row">
+        <a class="btn small" href="/api/v1/analyses/{{ aid }}/labels.png" download="flaca_label_map.png">Color map (PNG)</a>
+        <a class="btn small" href="/api/v1/analyses/{{ aid }}/charts/pie.png" download>Pie chart (PNG)</a>
+      </div>
+    </section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script type="module">
+  import { initResults } from '/static/js/results.js?v={{ asset_version }}';
+  initResults({ analysisUrl: '/api/v1/analyses/{{ aid }}' });
+</script>
+{% endblock %}

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import uvicorn
 
 from config import STATIC_DIR, TEMP_DIR
@@ -15,7 +15,7 @@ from flaca.sessions import SessionExpired
 import hosting
 
 # Import the routers
-from routers import polygon, color, mesh_3d, annotator
+from routers import polygon, color, mesh_3d, annotator, uploads
 
 hosting.register_heif()
 
@@ -35,12 +35,18 @@ async def lifespan(app):
 
 app = FastAPI(title="Archaeological Image Analysis Suite", lifespan=lifespan)
 app.add_middleware(hosting.TokenMiddleware)
+app.add_middleware(hosting.UploadLimitMiddleware)
 
 
 @app.exception_handler(SessionExpired)
 async def session_expired(request: Request, exc: SessionExpired):
     return JSONResponse({"error": "session_expired",
                          "message": "This session has expired. Please upload the image again."}, status_code=410)
+
+
+@app.exception_handler(uploads.UploadProblem)
+async def upload_problem(request: Request, exc):
+    return JSONResponse({"error": "bad_request", "message": exc.message}, status_code=exc.status)
 
 
 @app.exception_handler(annotator.AnnotatorError)
@@ -61,11 +67,22 @@ app.mount("/static_results", StaticFiles(directory=STATIC_DIR), name="static_res
 app.mount("/temp_uploads", StaticFiles(directory=TEMP_DIR), name="temp_uploads")
 
 # Include Routers
+app.include_router(uploads.router)
 app.include_router(polygon.router)
 app.include_router(color.router)
 if hosting.ENABLE_MESH:
     app.include_router(mesh_3d.router)
 app.include_router(annotator.router)
+
+
+@app.get("/annotate")
+async def annotate_alias():
+    return RedirectResponse("/annotator", status_code=303)
+
+
+@app.get("/mesh")
+async def mesh_alias():
+    return RedirectResponse("/mesh_upload", status_code=303)
 
 MESH_CARD = """
 <a href="/mesh_upload" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">

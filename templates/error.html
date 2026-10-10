@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block main %}
+<div class="card" style="max-width: 640px; margin: 3rem auto;">
+  <h1>{{ title }}</h1>
+  <p>{{ message }}</p>
+  <p><a class="btn primary" href="{{ back_url }}">{{ back_label }}</a></p>
+</div>
+{% endblock %}

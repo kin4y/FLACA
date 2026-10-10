@@ -55,6 +55,19 @@ class ColorParams:
     show_input: bool = True
     show_plots_initial: bool = False
     show_plots_final: bool = True
+    # Optional extras. All are off by default: they change the numbers on purpose.
+    exclude_edge_px: int = 0          # leave out a band this wide (px) inside the object outline
+    exclude_glare: bool = False       # leave out specular glare: L* > glare_L and chroma < glare_C
+    glare_L: float = 90.0
+    glare_C: float = 10.0
+    exclude_shadow: bool = False      # leave out deep shadow: L* < shadow_L
+    shadow_L: float = 12.0
+    exclude_achromatic: bool = False  # leave out every dark or grey pixel (L_thresh / C_thresh)
+    smooth_size: int = 0              # "clean up speckles": superpixel size in px (0 = off)
+    scaled_weights: bool = False      # feature weights scale the standardized features
+    texture: bool = False             # also group the surface by texture
+    texture_k: int = 3
+    texture_size: int = 16            # superpixel size for the texture features (px)
 
     @property
     def weights(self):
@@ -97,7 +110,33 @@ class ColorParams:
             raise ParamError("At least one feature weight (L*, a*, b*, C or hue) must be above 0.")
         if self.size_mode not in ("sqrt", "linear", "log", "const"):
             raise ParamError("size_mode must be one of sqrt, linear, log, const.")
+        if self.exclude_edge_px < 0 or self.smooth_size < 0:
+            raise ParamError("Edge band and speckle cleanup sizes cannot be negative.")
+        if self.smooth_size and not 3 <= self.smooth_size <= 200:
+            raise ParamError("The speckle cleanup size must be between 3 and 200 px.")
+        if not 2 <= self.texture_k <= 12:
+            raise ParamError("The number of texture groups must be between 2 and 12.")
+        if not 6 <= self.texture_size <= 200:
+            raise ParamError("The texture patch size must be between 6 and 200 px.")
         return self
+
+    @property
+    def changes_numbers(self):
+        """Names of the enabled options that change percentages compared to the plain method."""
+        on = []
+        if self.exclude_edge_px:
+            on.append("edge ring excluded")
+        if self.exclude_glare:
+            on.append("glare excluded")
+        if self.exclude_shadow:
+            on.append("deep shadow excluded")
+        if self.exclude_achromatic:
+            on.append("dark and grey areas excluded")
+        if self.smooth_size:
+            on.append("speckles cleaned up")
+        if self.scaled_weights:
+            on.append("scaled feature weights")
+        return on
 
 
 DEFAULTS = ColorParams()

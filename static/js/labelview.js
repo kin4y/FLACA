@@ -6,6 +6,9 @@
 // never needs the server.
 
 export const NOT_ANALYZED = 255;
+// Codes 251-254: inside the object but left out on request (dark/grey, shadow, glare, edge band)
+const EXCLUDED_MIN = 251, EXCLUDED_MAX = 254;
+const HATCH = [255, 45, 149];
 
 async function decode(url, raw) {
   const res = await fetch(url);
@@ -63,6 +66,23 @@ export class LabelView {
 
   setPalette(palette) {
     this.palette = palette.map(p => p.rgb);
+  }
+
+  /** Swaps in another label map of the same size (e.g. texture groups) and its palette. */
+  setLabels(labels, palette) {
+    if (labels.width !== this.width || labels.height !== this.height) throw new Error('Label map size differs');
+    this.labels = labels;
+    this.setPalette(palette);
+    this.lut = new Uint8Array(256).map((_, i) => i);
+    this.hidden = new Set();
+  }
+
+  /** Number of pixels per code in the current label map. */
+  counts() {
+    const c = new Float64Array(256);
+    const d = this.labels.data;
+    for (let i = 0; i < d.length; i++) c[d[i]]++;
+    return c;
   }
 
   /** remap[i] = cluster that label i is shown as (used after merging clusters) */
@@ -137,6 +157,18 @@ export class LabelView {
         }
       }
     }
+    if (mode !== 'original') this.hatchExcluded(out, lab);
     this.ctx.putImageData(this.out, 0, 0);
+  }
+
+  hatchExcluded(out, lab) {
+    const w = this.width, n = w * this.height;
+    for (let i = 0; i < n; i++) {
+      const v = lab[i];
+      if (v < EXCLUDED_MIN || v > EXCLUDED_MAX) continue;
+      const x = i % w, y = (i - x) / w, j = i * 4;
+      if ((x + y) % 6 < 2) { out[j] = HATCH[0]; out[j + 1] = HATCH[1]; out[j + 2] = HATCH[2]; out[j + 3] = 255; }
+      else { out[j] *= 0.5; out[j + 1] *= 0.5; out[j + 2] *= 0.5; out[j + 3] = 255; }
+    }
   }
 }

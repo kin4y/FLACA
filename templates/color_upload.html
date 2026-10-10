@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Measure colors{% endblock %}
+{% block main %}
+<ol class="steps" aria-label="Steps">
+  <li class="current"><span class="num">1</span> Upload</li>
+  <li><span class="num">2</span> Check the outline</li>
+  <li><span class="num">3</span> Results</li>
+</ol>
+<div class="page-head">
+  <div>
+    <h1>Measure colors</h1>
+    <p>Upload a photo of an object. FLACA finds the object, groups its colors and tells you how much of the surface each color covers.</p>
+  </div>
+</div>
+<div class="grid-2">
+  <section class="card" aria-labelledby="up-h">
+    <h2 id="up-h" class="sr-only">Upload a photo</h2>
+    <div class="dropzone" id="drop">
+      <input type="file" id="file" accept="image/*,.heic,.heif,.tif,.tiff" aria-label="Choose a photo">
+      <img class="preview" id="local-preview" alt="" hidden>
+      <div class="big" id="drop-title">Drop a photo here, or click to choose one</div>
+      <div class="muted small">JPG, PNG, TIFF, WebP or iPhone HEIC{% if max_upload_mb %} · up to {{ max_upload_mb }} MB{% endif %}</div>
+    </div>
+    <div class="row" id="progress" hidden style="margin-top: 0.9rem">
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="progress-text" role="status">Uploading…</span>
+    </div>
+    <div class="notice error" id="upload-error" hidden style="margin-top: 0.9rem"></div>
+  </section>
+  <aside class="card">
+    <h2>Before you start</h2>
+    <label class="check">
+      <input type="checkbox" id="detect" checked>
+      <span>Detect the object automatically
+        <span class="help">FLACA separates the object from the background. You check, and if needed adjust, the outline in the next step.</span>
+      </span>
+    </label>
+    <h3 style="margin-top: 1rem">Tips for good results</h3>
+    <ul class="small muted" style="padding-left: 1.1rem; margin: 0">
+      <li>Photograph straight from above, the whole object in view.</li>
+      <li>Use even light without harsh shadows or glare.</li>
+      <li>A plain background in a clearly different color (a grey card is ideal) makes the outline easy to find.</li>
+      <li>Place a scale bar next to the object if you want areas in cm².</li>
+    </ul>
+    <p class="small muted" style="margin-top: 0.9rem">Already cut out the object? Transparent PNGs from the <a href="/cut">cutting tool</a> keep their outline.</p>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script type="module">
+  import { upload, dropzone } from '/static/js/app.js';
+  const zone = document.getElementById('drop');
+  const err = document.getElementById('upload-error');
+  const prog = document.getElementById('progress');
+  const progText = document.getElementById('progress-text');
+  const maxBytes = {{ (max_upload_mb or 0) * 1024 * 1024 }};
+  dropzone(zone, async file => {
+    err.hidden = true;
+    if (maxBytes && file.size > maxBytes) {
+      err.textContent = `This file is ${(file.size / 1048576).toFixed(0)} MB; the limit is {{ max_upload_mb }} MB. Please use a smaller image.`;
+      err.hidden = false;
+      return;
+    }
+    const img = document.getElementById('local-preview');
+    img.hidden = true;
+    img.onload = () => { img.hidden = false; document.getElementById('drop-title').textContent = file.name; };
+    img.onerror = () => { document.getElementById('drop-title').textContent = file.name; };
+    img.src = URL.createObjectURL(file);
+    prog.hidden = false;
+    progText.textContent = 'Uploading…';
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+      const up = await upload('/api/v1/uploads', fd, p => { progText.textContent = p < 1 ? `Uploading… ${Math.round(p * 100)} %` : 'Reading the image…'; });
+      const detect = document.getElementById('detect').checked ? '1' : '0';
+      location.href = `/color/check/${up.id}?detect=${detect}`;
+    } catch (e) {
+      prog.hidden = true;
+      err.textContent = e.message;
+      err.hidden = false;
+    }
+  });
+</script>
+{% endblock %}

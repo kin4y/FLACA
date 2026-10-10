@@ -112,13 +112,27 @@ def v2_pipeline(path, k=5, timer=None, **kw):
     return bench_stages(path, k=k, timer=timer, **kw)
 
 
-def http_flow(client, data):
-    """The web app's flow from upload to a results page; returns the asset URLs the page loads first."""
-    r = client.post("/color_analyze", files={"ref_image": ("photo.jpg", data, "image/jpeg")},
-                    data={"k": "5"}, follow_redirects=False)
-    sid = r.headers["location"].rsplit("/", 1)[1]
-    client.get(r.headers["location"])
-    meta = client.get(f"/api/v1/analyses/{sid}").json()
+def http_flow(client, data, timings=None):
+    """The web app's flow from upload to a ready results page (detection on, as by default).
+    Returns the asset URLs the results page loads first."""
+    def step(name, fn):
+        t = time.perf_counter()
+        out = fn()
+        if timings is not None:
+            timings[name] = timings.get(name, 0.0) + time.perf_counter() - t
+        return out
+    up = step("upload", lambda: client.post("/api/v1/uploads", files={"file": ("photo.jpg", data, "image/jpeg")}).json())
+    uid = up["id"]
+    step("check page", lambda: (client.get(f"/color/check/{uid}"), client.get(up["preview_url"])))
+    step("detect", lambda: client.post(f"/api/v1/uploads/{uid}/detect", json={}))
+    step("check page", lambda: client.get(f"/api/v1/uploads/{uid}/mask.png"))
+    r = step("analyze", lambda: client.post("/api/v1/analyses", json={"upload_id": uid, "params": {"k": 5}}).json())
+    step("results page", lambda: client.get(r["url"]))
+    meta = step("results page", lambda: client.get(f"/api/v1/analyses/{r['id']}").json())
+    if timings is not None:
+        t = time.perf_counter()
+        client.get(f"/api/v1/uploads/{uid}/suggest-k")
+        timings["(suggest k, in parallel)"] = time.perf_counter() - t
     return [meta["preview"]["photo_url"], meta["preview"]["labels_url"], "/static/js/results.js",
             "/static/js/labelview.js", "/static/js/charts.js"]
 
@@ -129,12 +143,17 @@ def http_bench(path):
     import app as app_module
     with open(path, "rb") as f:
         data = f.read()
+    timings = {}
     with TestClient(app_module.app) as client:
         t0 = time.perf_counter()
-        assets = http_flow(client, data)
+        assets = http_flow(client, data, timings)
+        t_assets = time.perf_counter()
         for a in assets:
             client.get(a)
-        dt = time.perf_counter() - t0
+        timings["results page"] += time.perf_counter() - t_assets
+        dt = time.perf_counter() - t0 - timings["(suggest k, in parallel)"]
+    for name, t in timings.items():
+        print(f"  {name:<26s} {t * 1000:7.0f} ms")
     print(f"\nHTTP upload -> results page ready: {dt * 1000:.0f} ms  ({len(assets)} assets)")
     print(f"  peak RSS   {peak_rss_mb():8.0f} MB")
     return dt

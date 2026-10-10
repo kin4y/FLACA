@@ -25,7 +25,7 @@ export function theme() {
 function frame(container, w, h, title, t) {
   container.textContent = '';
   const s = node('svg', { viewBox: `0 0 ${w} ${h}`, width: '100%', role: 'img', 'aria-label': title,
-    'font-family': t.font, 'font-size': 12, xmlns: NS });
+    'font-family': t.font, 'font-size': 15, xmlns: NS });
   node('rect', { x: 0, y: 0, width: w, height: h, fill: t.bg }, s);
   node('title', {}, s, title);
   container.appendChild(s);
@@ -66,8 +66,8 @@ export function pieChart(container, clusters, { showLabels = true, minPercent = 
       node('polyline', { points: `${x1},${y1} ${x2},${y2} ${x2 + (cos >= 0 ? 10 : -10)},${y2}`, fill: 'none',
         stroke: t.sub, 'stroke-width': 1 }, s);
       const anchor = cos >= 0 ? 'start' : 'end', tx = x2 + (cos >= 0 ? 13 : -13);
-      node('text', { x: tx, y: y2 - 2, 'text-anchor': anchor, fill: t.text, 'font-weight': 600 }, s, c.display || c.label);
-      node('text', { x: tx, y: y2 + 12, 'text-anchor': anchor, fill: t.sub }, s, `${c.percent.toFixed(1)} %`);
+      node('text', { x: tx, y: y2 - 3, 'text-anchor': anchor, fill: t.text, 'font-weight': 600 }, s, c.label);
+      node('text', { x: tx, y: y2 + 14, 'text-anchor': anchor, fill: t.sub }, s, `${c.percent.toFixed(1)} %`);
     }
   }
   return s;
@@ -144,7 +144,7 @@ function scatter(container, bins, clusters, { xKey, yKey, achro, title, xLabel, 
   }
   const ks = [...byCluster.keys()].sort((a, b) => a - b);
   const legendRows = Math.ceil(ks.length / 6);
-  const W = 520, plotH = square ? 470 : 330, m = { l: 48, r: 16, t: 14, b: 44 + legendRows * 18 };
+  const W = 520, plotH = square ? 470 : 330, m = { l: 54, r: 16, t: 14, b: 50 + legendRows * 22 };
   const H = plotH + m.t + m.b;
   const s = frame(container, W, H, title, t);
   const xs = idx.map(i => bins[xKey][i]), ys = idx.map(i => bins[yKey][i]);
@@ -166,16 +166,16 @@ function scatter(container, bins, clusters, { xKey, yKey, achro, title, xLabel, 
   for (let v = Math.ceil(x0 / xstep) * xstep; v <= x1; v += xstep) {
     node('line', { x1: sx(v), y1: m.t, x2: sx(v), y2: m.t + ph, stroke: t.grid,
       'stroke-width': Math.abs(v) < 1e-9 && square ? 1.2 : 0.5 }, s);
-    node('text', { x: sx(v), y: m.t + ph + 15, 'text-anchor': 'middle', fill: t.sub, 'font-size': 10 }, s,
+    node('text', { x: sx(v), y: m.t + ph + 15, 'text-anchor': 'middle', fill: t.sub, 'font-size': 13 }, s,
       String(Math.round(v * 100) / 100));
   }
   for (let v = Math.ceil(y0 / ystep) * ystep; v <= y1; v += ystep) {
     node('line', { x1: m.l, y1: sy(v), x2: m.l + pw, y2: sy(v), stroke: t.grid,
       'stroke-width': Math.abs(v) < 1e-9 && square ? 1.2 : 0.5 }, s);
-    node('text', { x: m.l - 6, y: sy(v) + 3, 'text-anchor': 'end', fill: t.sub, 'font-size': 10 }, s,
+    node('text', { x: m.l - 6, y: sy(v) + 3, 'text-anchor': 'end', fill: t.sub, 'font-size': 13 }, s,
       String(Math.round(v * 100) / 100));
   }
-  node('text', { x: m.l + pw / 2, y: m.t + ph + 32, 'text-anchor': 'middle', fill: t.text }, s, xLabel);
+  node('text', { x: m.l + pw / 2, y: m.t + ph + 34, 'text-anchor': 'middle', fill: t.text }, s, xLabel);
   node('text', { x: 13, y: m.t + ph / 2, 'text-anchor': 'middle', fill: t.text,
     transform: `rotate(-90 13 ${m.t + ph / 2})` }, s, yLabel);
   if (!idx.length) {
@@ -205,10 +205,10 @@ function scatter(container, bins, clusters, { xKey, yKey, achro, title, xLabel, 
   }
   // legend below the plot: hull color per cluster
   ks.forEach((k, j) => {
-    const x = m.l + (j % 6) * (pw / 6), y = m.t + ph + 44 + Math.floor(j / 6) * 18;
-    node('rect', { x, y: y - 9, width: 10, height: 10, fill: TAB10[k % TAB10.length] }, s);
+    const x = m.l + (j % 6) * (pw / 6), y = m.t + ph + 52 + Math.floor(j / 6) * 22;
+    node('rect', { x, y: y - 11, width: 12, height: 12, fill: TAB10[k % TAB10.length] }, s);
     const c = clusters[k];
-    node('text', { x: x + 14, y, fill: t.text, 'font-size': 11 }, s, (c ? (c.display || c.label) : `C${k + 1}`).slice(0, 12));
+    node('text', { x: x + 16, y, fill: t.text, 'font-size': 13 }, s, c ? c.label : `C${k + 1}`);
   });
   return s;
 }

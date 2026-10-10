@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}Cut out an object{% endblock %}
+{% block head %}
+<style>
+  .cut-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 1.25rem; align-items: start; }
+  @media (max-width: 1000px) { .cut-layout { grid-template-columns: minmax(0, 1fr); } }
+  .editor { position: relative; height: 70vh; min-height: 420px; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--border);
+    background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 18px 18px; touch-action: none; }
+  .editor canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+  .editor.panning canvas { cursor: grabbing; }
+  .editor .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 0.75rem; }
+  .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  .swatches button { aspect-ratio: 1; border-radius: 5px; border: 2px solid var(--border-strong); cursor: pointer; padding: 0; }
+  .swatches button[aria-pressed="true"] { outline: 3px solid var(--primary); outline-offset: 1px; }
+  .keys { font-size: 0.8rem; color: var(--text-sub); margin: 0; padding-left: 1.1rem; }
+  .keys kbd { font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 4px; padding: 0 0.3rem; background: var(--surface-2); }
+</style>
+{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>Cut out an object</h1>
+    <p>Outline the object (or let FLACA find it), then download it with a new background or measure its colors.</p>
+  </div>
+</div>
+<div class="cut-layout">
+  <section class="card">
+    <div class="stage-bar">
+      <div class="row">
+        <button class="btn primary" id="btn-auto" type="button" disabled>Auto-detect</button>
+        <label class="check" style="margin: 0"><input type="checkbox" id="multi"> <span>Several objects</span></label>
+        <button class="btn" id="btn-new" type="button" disabled title="Start another outline (N)">New outline</button>
+        <button class="btn" id="btn-close" type="button" disabled title="Close the outline you are drawing (C or Enter)">Close outline</button>
+      </div>
+      <div class="row">
+        <button class="btn small" id="btn-undo" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
+        <button class="btn small" id="btn-redo" type="button" disabled title="Redo (Ctrl+Shift+Z)">Redo</button>
+        <button class="btn small" id="btn-fit" type="button" disabled title="Fit the image (F)">Fit</button>
+        <button class="btn small danger" id="btn-clear" type="button" disabled>Clear all</button>
+      </div>
+    </div>
+    <div class="editor" id="editor">
+      <canvas id="canvas" tabindex="0" aria-label="Image editor: click to add outline points"></canvas>
+      <div class="empty" id="empty">
+        <div class="dropzone" id="drop" style="max-width: 460px">
+          <input type="file" id="file" accept="image/*,.heic,.heif,.tif,.tiff" aria-label="Choose a photo">
+          <div class="big">Drop a photo here, or click to choose one</div>
+          <div class="muted small">JPG, PNG, TIFF, WebP or HEIC{% if max_upload_mb %} · up to {{ max_upload_mb }} MB{% endif %}</div>
+        </div>
+      </div>
+    </div>
+    <div class="row small muted" style="justify-content: space-between; margin-top: 0.4rem">
+      <span id="status" role="status">Load an image to start.</span><span id="zoom">100 %</span>
+    </div>
+  </section>
+
+  <aside class="stack">
+    <section class="card" id="back-card" hidden>
+      <h2>Outline for the color analysis</h2>
+      <p class="small muted">Adjust the outline, then go back. Only the area inside is measured.</p>
+      <button class="btn primary block" id="btn-use" type="button">Use this outline</button>
+      <a class="btn ghost block" id="btn-cancel" style="margin-top: 0.5rem">Cancel</a>
+    </section>
+    <section class="card">
+      <h2>Background</h2>
+      <div class="swatches" id="swatches" role="group" aria-label="Background color"></div>
+      <label class="check" style="margin-top: 0.8rem"><input type="checkbox" id="crop"> <span>Crop to the outline<span class="help">Keeps a 10 px margin around it.</span></span></label>
+    </section>
+    <section class="card">
+      <h2>Next</h2>
+      <button class="btn primary block" id="btn-analyze" type="button" disabled>Measure colors</button>
+      <div class="row" style="margin-top: 0.6rem">
+        <button class="btn" id="btn-png-alpha" type="button" disabled style="flex: 1">Transparent PNG</button>
+        <button class="btn" id="btn-png-flat" type="button" disabled style="flex: 1">Flat PNG</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>How to edit</h2>
+      <ul class="keys">
+        <li>Click to add points; click the first point or press <kbd>C</kbd> to close.</li>
+        <li>Drag a point to move it; click on a line to add a point.</li>
+        <li>Right-click a point to delete it.</li>
+        <li>Scroll to zoom; drag with the middle button or <kbd>Space</kbd> + drag to move.</li>
+        <li><kbd>N</kbd> new outline · <kbd>Del</kbd> delete selected · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Esc</kbd> stop drawing</li>
+      </ul>
+    </section>
+  </aside>
+</div>
+<script type="application/json" id="page-data">{{ {"upload": upload, "back": back} | tojson }}</script>
+{% endblock %}
+{% block scripts %}
+<script type="module" src="/static/js/cutter.js?v={{ asset_version }}"></script>
+{% endblock %}

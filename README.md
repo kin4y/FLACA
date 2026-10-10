@@ -91,6 +91,7 @@ roughly half as fast, so expect about twice these v2 times there.
 | render (v2: label map + preview for the browser) | 3718 ms | 221 ms |
 | **total** | **17.1 s** | **0.52 s** |
 | upload → results page ready (HTTP) | 17.8 s | 0.55 s |
+| same, with the v2 3-step flow and automatic object detection | – | 1.26 s |
 | switching clusters on the results page | new PNG per cluster | instant (drawn in the browser) |
 | peak memory, 12 MP | 2.4 GB | 0.72 GB |
 | 24 MP: time / peak memory (HTTP) | 37.1 s / 3.3 GB | 0.93 s / 1.18 GB |

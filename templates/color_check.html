@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% block title %}Check the outline{% endblock %}
+{% macro tech(name) %}<span class="tech">{{ name }}</span>{% endmacro %}
+{% block main %}
+<ol class="steps" aria-label="Steps">
+  <li class="done"><span class="num">1</span> Upload</li>
+  <li class="current"><span class="num">2</span> Check the outline</li>
+  <li><span class="num">3</span> Results</li>
+</ol>
+<div class="grid-2">
+  <section class="card" aria-labelledby="outline-h">
+    <div class="stage-bar">
+      <div>
+        <h1 id="outline-h" style="font-size: 1.25rem; margin: 0">Check the outline</h1>
+        <div class="small muted">Only the area inside the outline is measured. {% if upload.filename %}<span class="nowrap">· {{ upload.filename }}</span>{% endif %}</div>
+      </div>
+      <span class="badge" id="confidence" hidden></span>
+    </div>
+    <div class="notice" id="outline-msg" role="status" style="margin-bottom: 0.75rem">Looking for the object…</div>
+    <div class="stage" id="stage"><canvas id="canvas" aria-label="Photo with the outline of the measured area"></canvas><div class="tip" id="tip" hidden></div></div>
+    <div class="row" style="margin-top: 0.8rem" id="outline-actions">
+      <button class="btn primary" id="btn-good" type="button">Looks good — measure colors</button>
+      <a class="btn" id="btn-adjust" href="/cut?upload={{ upload.id }}&amp;back=check">Adjust outline</a>
+      <button class="btn" id="btn-whole" type="button">Use the whole image</button>
+      <button class="btn" id="btn-detect" type="button" hidden>Detect the object</button>
+      <label class="check" style="margin: 0 0 0 0.25rem" title="Keep every object larger than 2 % of the image, e.g. several sherds">
+        <input type="checkbox" id="multi"> <span>Several objects</span>
+      </label>
+    </div>
+    <div class="row" style="margin-top: 0.6rem">
+      <button class="btn small" id="btn-smart" type="button" hidden>Smart select…</button>
+      <button class="btn small" id="btn-scale" type="button">Set scale…</button>
+      <span class="small muted" id="scale-info"></span>
+    </div>
+    <div class="notice" id="smart-panel" hidden style="margin-top: 0.75rem">
+      <strong>Smart selection.</strong> Click on the object; right-click (or Alt-click) on background to remove it.
+      <div class="row" style="margin-top: 0.5rem">
+        <button class="btn small" id="smart-undo" type="button">Undo last point</button>
+        <button class="btn small primary" id="smart-done" type="button">Done</button>
+        <span class="small muted" id="smart-status"></span>
+      </div>
+    </div>
+    <div class="notice" id="scale-panel" hidden style="margin-top: 0.75rem">
+      <strong>Scale.</strong> Click both ends of a scale bar (or any known length) in the photo, then enter the length.
+      <div class="row" style="margin-top: 0.5rem">
+        <input type="number" id="scale-length" min="0" step="any" placeholder="Length" style="width: 7rem" aria-label="Length">
+        <select id="scale-unit" style="width: 5rem" aria-label="Unit"><option>mm</option><option selected>cm</option><option>m</option><option>in</option></select>
+        <button class="btn small primary" id="scale-save" type="button" disabled>Save scale</button>
+        <button class="btn small" id="scale-cancel" type="button">Cancel</button>
+        <button class="btn small danger" id="scale-clear" type="button">Remove scale</button>
+      </div>
+    </div>
+  </section>
+
+  <aside class="card" aria-labelledby="settings-h">
+    <h2 id="settings-h">Settings</h2>
+    <form id="settings" novalidate>
+      <div class="field">
+        <div class="label"><label for="k">How many colors?{{ tech("k") }}</label></div>
+        <input type="number" id="k" name="k" min="1" max="50" value="{{ defaults.k }}" required>
+        <span class="help" id="k-suggest">Counting the distinct colors…</span>
+        <div id="k-curve" class="adv" style="margin-top: 0.4rem"></div>
+      </div>
+
+      <fieldset>
+        <legend>Leave out of the measurement</legend>
+        <label class="check"><input type="checkbox" name="exclude_glare"> <span>Shiny glare<span class="tech">exclude_glare</span>
+          <span class="help">Very light, colorless spots from reflections.</span></span></label>
+        <label class="check"><input type="checkbox" name="exclude_shadow"> <span>Deep shadows<span class="tech">exclude_shadow</span>
+          <span class="help">Very dark areas where no color can be seen.</span></span></label>
+        <label class="check"><input type="checkbox" name="exclude_achromatic"> <span>Dark and grey areas<span class="tech">exclude_achromatic</span>
+          <span class="help">Everything darker or greyer than the limits below.</span></span></label>
+        <label class="check"><input type="checkbox" id="edge-on"> <span>A band along the outline<span class="tech">exclude_edge_px</span>
+          <span class="help">Edges often carry shadows and glare.</span></span></label>
+        <div class="field" id="edge-field" hidden style="margin-left: 1.6rem">
+          <div class="range-row"><input type="range" name="exclude_edge_px" min="1" max="60" value="10" aria-label="Band width in pixels"><output>10 px</output></div>
+        </div>
+      </fieldset>
+
+      <div class="field">
+        <div class="label"><label for="smooth">Clean up speckles{{ tech("smooth_size") }}</label></div>
+        <select id="smooth" name="smooth_size">
+          <option value="0" selected>Off</option>
+          <option value="6">Light</option>
+          <option value="12">Medium</option>
+          <option value="24">Strong</option>
+        </select>
+        <span class="help">Gives small specks (dust, glare dots) the color of their surroundings.</span>
+      </div>
+
+      <label class="check"><input type="checkbox" name="texture" id="texture-on"> <span>Also group by texture<span class="tech">texture</span>
+        <span class="help">Smooth vs. rough surfaces, e.g. glaze and corrosion.</span></span></label>
+      <div class="field" id="texture-k-field" hidden style="margin-left: 1.6rem">
+        <div class="label"><label for="texture_k">Texture groups{{ tech("texture_k") }}</label></div>
+        <input type="number" id="texture_k" name="texture_k" min="2" max="12" value="{{ defaults.texture_k }}">
+      </div>
+
+      <details class="adv" style="margin: 0.5rem 0 1rem">
+        <summary style="cursor: pointer; font-weight: 650">Expert settings</summary>
+        <div style="margin-top: 0.75rem">
+          <fieldset>
+            <legend>Color features used for grouping</legend>
+            <div class="grid-fields">
+              <label class="field"><span class="label">Lightness<span class="tech">weight_L</span></span><input type="number" step="0.1" min="0" name="weight_L" value="{{ defaults.weight_L }}"></label>
+              <label class="field"><span class="label">Chroma<span class="tech">weight_C</span></span><input type="number" step="0.1" min="0" name="weight_C" value="{{ defaults.weight_C }}"></label>
+              <label class="field"><span class="label">Red–green<span class="tech">weight_a</span></span><input type="number" step="0.1" min="0" name="weight_a" value="{{ defaults.weight_a }}"></label>
+              <label class="field"><span class="label">Blue–yellow<span class="tech">weight_b</span></span><input type="number" step="0.1" min="0" name="weight_b" value="{{ defaults.weight_b }}"></label>
+              <label class="field"><span class="label">Hue angle<span class="tech">weight_h</span></span><input type="number" step="0.1" min="0" name="weight_h" value="{{ defaults.weight_h }}"></label>
+            </div>
+            <label class="check"><input type="checkbox" name="scaled_weights"> <span>Weights scale the features<span class="tech">scaled_weights</span>
+              <span class="help">Off (the classic method): any weight above 0 just switches a feature on.</span></span></label>
+          </fieldset>
+          <div class="grid-fields">
+            <label class="field"><span class="label">Dark limit (L*)<span class="tech">L_thresh</span></span><input type="number" step="0.1" name="L_thresh" value="{{ defaults.L_thresh }}"></label>
+            <label class="field"><span class="label">Grey limit (chroma)<span class="tech">C_thresh</span></span><input type="number" step="0.01" name="C_thresh" value="{{ defaults.C_thresh }}"></label>
+            <label class="field"><span class="label">Detail level<span class="tech">ab_step</span></span><input type="number" step="0.1" min="0.001" name="ab_step" value="{{ defaults.ab_step }}"></label>
+            <label class="field"><span class="label">Speed vs. precision<span class="tech">shrink_img</span></span><input type="number" step="0.01" min="0.01" max="1" name="shrink_img" value="{{ defaults.shrink_img }}"></label>
+            <label class="field"><span class="label">Random seed<span class="tech">random_seed</span></span><input type="number" step="1" name="random_seed" value="{{ defaults.random_seed }}"></label>
+            <label class="field"><span class="label">Texture patch (px)<span class="tech">texture_size</span></span><input type="number" min="6" max="200" name="texture_size" value="{{ defaults.texture_size }}"></label>
+            <label class="field"><span class="label">Glare above L*<span class="tech">glare_L</span></span><input type="number" step="0.5" name="glare_L" value="{{ defaults.glare_L }}"></label>
+            <label class="field"><span class="label">Glare below chroma<span class="tech">glare_C</span></span><input type="number" step="0.5" name="glare_C" value="{{ defaults.glare_C }}"></label>
+            <label class="field"><span class="label">Shadow below L*<span class="tech">shadow_L</span></span><input type="number" step="0.5" name="shadow_L" value="{{ defaults.shadow_L }}"></label>
+          </div>
+          <fieldset>
+            <legend>Charts and report</legend>
+            <div class="grid-fields">
+              <label class="field"><span class="label">Point size<span class="tech">point_size</span></span><input type="number" min="1" name="point_size" value="{{ defaults.point_size }}"></label>
+              <label class="field"><span class="label">Point size by<span class="tech">size_mode</span></span>
+                <select name="size_mode"><option value="sqrt" selected>square root of count</option><option value="linear">count</option><option value="log">log of count</option><option value="const">same size</option></select></label>
+              <label class="field"><span class="label">Max. chromatic bins<span class="tech">top_n_chroma</span></span><input type="number" min="1" name="top_n_chroma" placeholder="all"></label>
+              <label class="field"><span class="label">Max. achromatic bins<span class="tech">top_n_achro</span></span><input type="number" min="1" name="top_n_achro" placeholder="all"></label>
+            </div>
+            <label class="check"><input type="checkbox" name="pie_show_labels" checked> <span>Labels on the pie chart<span class="tech">pie_show_labels</span></span></label>
+            <label class="check"><input type="checkbox" name="show_input" checked> <span>Input image in the report<span class="tech">show_input</span></span></label>
+            <label class="check"><input type="checkbox" name="show_plots_initial"> <span>Bins before grouping in the report<span class="tech">show_plots_initial</span></span></label>
+            <label class="check"><input type="checkbox" name="show_plots_final" checked> <span>Grouped bins in the report<span class="tech">show_plots_final</span></span></label>
+          </fieldset>
+        </div>
+      </details>
+
+      <div class="notice warn small" id="changes-warning" hidden></div>
+      <div class="row" style="margin-top: 0.75rem">
+        <button class="btn primary large" id="btn-analyze" type="submit">Measure colors</button>
+        <button class="btn ghost small" id="btn-reset" type="button">Reset settings</button>
+      </div>
+      <div class="notice error" id="analyze-error" hidden style="margin-top: 0.75rem"></div>
+    </form>
+  </aside>
+</div>
+<script type="application/json" id="page-data">{{ {"upload": upload, "defaults": defaults, "smart": smart} | tojson }}</script>
+{% endblock %}
+{% block scripts %}
+<script type="module" src="/static/js/color_check.js?v={{ asset_version }}"></script>
+{% endblock %}
