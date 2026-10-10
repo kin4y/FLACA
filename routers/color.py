@@ -84,10 +84,12 @@ async def color_analyze(
     
     src = None
     if ref_image and ref_image.filename:
-        src = os.path.join(TEMP_DIR, ref_image.filename)
+        # Never trust the client filename: keep only the extension
+        ext = os.path.splitext(ref_image.filename)[1].lower()[:10]
+        src = os.path.join(TEMP_DIR, f"{uuid.uuid4().hex}{ext}")
         with open(src, "wb") as f: shutil.copyfileobj(ref_image.file, f)
-    elif preprocessed_file and os.path.exists(os.path.join(TEMP_DIR, preprocessed_file)): src = os.path.join(TEMP_DIR, preprocessed_file)
-    elif reuse_path and os.path.exists(reuse_path): src = reuse_path
+    elif preprocessed_file and os.path.exists(os.path.join(TEMP_DIR, os.path.basename(preprocessed_file))): src = os.path.join(TEMP_DIR, os.path.basename(preprocessed_file))
+    elif reuse_path and os.path.exists(reuse_path) and os.path.dirname(os.path.abspath(reuse_path)) == os.path.abspath(TEMP_DIR): src = reuse_path
     
     if not src: return page_layout("<h3>❌ Error</h3><p>No valid image provided.</p>")
 

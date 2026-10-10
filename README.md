@@ -1,3 +1,12 @@
+---
+title: FLACA
+emoji: 🎨
+colorFrom: blue
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
 # How to use FLACA (Installing Instructions follow)
 After successfully installing FLACA and all dependencies locally on your computer you are able to run it from your console by running 
 ```bash
@@ -41,3 +50,11 @@ For pictures which despict objects which are orthogonal to the camera, but not a
 ![](media/sc3.jpg "Settings")
 ![](media/sc4.jpg "Resuls")
 
+
+# Hosting online (free, Hugging Face Spaces)
+1. Create a Space at https://huggingface.co/new-space, choose **Docker** as SDK and the free CPU hardware.
+2. In the Space under **Settings → Variables and secrets**, add a secret `FLACA_TOKENS` with comma-separated access tokens, e.g. `alice-7f3k2,bob-9x1p4`. Generate tokens with `python -c "import secrets; print(secrets.token_urlsafe(8))"`.
+3. Push this repository to the Space: `git remote add space https://huggingface.co/spaces/<user>/<space>` and `git push space flaca_v2:main` (use an HF access token with write rights as password).
+4. Hand out links like `https://<user>-<space>.hf.space/?token=alice-7f3k2`. The token is remembered in a cookie for 90 days. Remove a token from the secret to revoke access.
+
+Optional variables: `FLACA_ENABLE_MESH` (`0` by default in Docker), `FLACA_MAX_AGE_MIN` (cleanup age for uploads and results, default 60), `FLACA_MAX_SESSIONS` (default 20). Without `FLACA_TOKENS` the app is open to everyone, which is also the default for local use.

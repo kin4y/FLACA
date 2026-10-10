@@ -1,3 +1,6 @@
+from hosting import ENABLE_MESH
+
+
 def modern_style():
     """Returns the CSS for the modern DARK MODE UI."""
     return """
@@ -386,12 +389,14 @@ def modern_style():
     """
 
 def page_layout(main, sidebar=None, show_nav=True):
-    nav_html = """
+    mesh_link = '<a href="/mesh_upload">☁️ 3D Mesh</a>' if ENABLE_MESH else ""
+    nav_html = f"""
     <nav>
         <a href="/">🏠 Home</a>
         <a href="/polygon_cutter">✂️ Polygon Cutter</a>
         <a href="/color_analysis">🎨 Color Analysis</a>
-        <a href="/mesh_upload">☁️ 3D Mesh</a>
+        <a href="/annotator">🧪 Annotator</a>
+        {mesh_link}
     </nav>
     """ if show_nav else ""
     

@@ -1,32 +1,25 @@
-# Create and write a template for .gitignore
-gitignore_content = """
-
+# Python
 __pycache__/
 *.pyc
+.venv/
 
-# Ignore Jupyter notebook files
+# Jupyter
 *.ipynb
+.ipynb_checkpoints/
+
+# Runtime output
+/static_results/
+/temp_uploads/
+/surface_percent_data/
+/debug_3d/
+
+# Local images and models (README screenshots stay tracked)
 *.png
-*.JPEG
 *.jpg
 *.jpeg
-/surface_percent_data
-/debug_3d
-/temp_uploads
-# Ignore Jupyter notebook checkpoint folders and files
-.ipynb_checkpoints/
-**/.ipynb_checkpoints/
-**/.ipynb_checkpoints/*
-**/.ipynb_checkpoints/*.ipynb
-**/.ipynb_checkpoints/README-checkpoint.md
-
-# Ignore hidden system files
-.DS_Store
-"""
-
-with open(".gitignore", "w") as f:
-    f.write(gitignore_content)
-
-print("Created .gitignore!")
-
+*.JPEG
+!/media/*
 sam2_b.pt
+
+# macOS
+.DS_Store

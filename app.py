@@ -1,16 +1,29 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 import uvicorn
 
-from routers import mesh_3d
 from config import STATIC_DIR, TEMP_DIR
 from ui_templates import page_layout
+from config import active_bundles
+import hosting
 
 # Import the routers
-from routers import polygon, color
+from routers import polygon, color, mesh_3d, annotator
 
-app = FastAPI(title="Archaeological Image Analysis Suite")
+hosting.register_heif()
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(hosting.cleanup_loop(stores=(active_bundles, annotator.sessions)))
+    yield
+    task.cancel()
+
+app = FastAPI(title="Archaeological Image Analysis Suite", lifespan=lifespan)
+app.add_middleware(hosting.TokenMiddleware)
 
 # Mount Static Directories
 app.mount("/static_results", StaticFiles(directory=STATIC_DIR), name="static_results")
@@ -19,11 +32,20 @@ app.mount("/temp_uploads", StaticFiles(directory=TEMP_DIR), name="temp_uploads")
 # Include Routers
 app.include_router(polygon.router)
 app.include_router(color.router)
-app.include_router(mesh_3d.router)
+if hosting.ENABLE_MESH:
+    app.include_router(mesh_3d.router)
+app.include_router(annotator.router)
+
+MESH_CARD = """
+<a href="/mesh_upload" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
+            <div style="font-size:3rem; margin-bottom:1rem;">☁️</div><h2>3D Mesh</h2><p style="color:var(--text-sub)">Analyze a textured OBJ model.</p>
+        </a>
+"""
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    main = """
+    mesh_card = MESH_CARD if hosting.ENABLE_MESH else ""
+    main = f"""
     <div style="text-align:center; max-width:700px; margin:0 auto;">
         <h2 style="font-size:2rem; color:var(--text-main); margin-bottom:0.5rem;">Select a Tool</h2>
         <p style="color:var(--text-sub);">Advanced digital tools for archaeological conservation and surface analysis.</p>
@@ -36,6 +58,10 @@ async def home():
         <a href="/color_analysis" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
             <div style="font-size:3rem; margin-bottom:1rem;">🎨</div><h2>Color Analysis</h2><p style="color:var(--text-sub)">Automated clustering (FLACA).</p>
         </a>
+        <a href="/annotator" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
+            <div style="font-size:3rem; margin-bottom:1rem;">🧪</div><h2>Color Annotator</h2><p style="color:var(--text-sub)">Pick a color, highlight similar pixels and group them.</p>
+        </a>
+        {mesh_card}
     </div>
     """
     return page_layout(main, sidebar=None, show_nav=True)
