@@ -4,6 +4,7 @@
     python bench.py --mp 24         # another size
     python bench.py --http          # end to end through the web app: upload -> results page
     python bench.py --legacy        # the pre-v2 engine (tests/legacy_engine.py), for comparison
+                                    # (the pre-v2 HTTP number, 17.8 s, is in the README)
 
 The test photo is generated once (procedurally, fixed seed) and cached in
 .bench_cache/. Peak memory is the process's maximum resident set size.
@@ -42,8 +43,10 @@ def peak_rss_mb():
 
 
 class Timer:
+    """Collects stage durations; a stage entered twice is added up."""
+
     def __init__(self):
-        self.stages = []
+        self.stages = {}
 
     def __call__(self, name):
         timer = self
@@ -53,13 +56,13 @@ class Timer:
                 self.t = time.perf_counter()
 
             def __exit__(self, *exc):
-                timer.stages.append((name, time.perf_counter() - self.t))
+                timer.stages[name] = timer.stages.get(name, 0.0) + time.perf_counter() - self.t
         return _Stage()
 
     def report(self, title):
-        total = sum(t for _, t in self.stages)
+        total = sum(self.stages.values())
         print(f"\n{title}")
-        for name, t in self.stages:
+        for name, t in self.stages.items():
             print(f"  {name:<10s} {t * 1000:8.0f} ms")
         print(f"  {'total':<10s} {total * 1000:8.0f} ms")
         print(f"  peak RSS   {peak_rss_mb():8.0f} MB")
@@ -109,23 +112,24 @@ def v2_pipeline(path, k=5, timer=None, **kw):
     return bench_stages(path, k=k, timer=timer, **kw)
 
 
-def http_bench(path, legacy):
-    """Upload -> analysis -> results page -> everything the page needs for its first view."""
+def http_flow(client, data):
+    """The web app's flow from upload to a results page; returns the asset URLs the page loads first."""
     import re
+    r = client.post("/color_analyze", files={"ref_image": ("photo.jpg", data, "image/jpeg")},
+                    data={"k": "5"}, follow_redirects=False)
+    page = client.get(r.headers["location"]).text
+    return re.findall(r'src="(/static_results/[^"]+)"', page)
+
+
+def http_bench(path):
+    """Upload -> analysis -> results page -> everything the page needs for its first view."""
     from fastapi.testclient import TestClient
     import app as app_module
     with open(path, "rb") as f:
         data = f.read()
     with TestClient(app_module.app) as client:
         t0 = time.perf_counter()
-        if legacy:
-            r = client.post("/color_analyze", files={"ref_image": ("photo.jpg", data, "image/jpeg")},
-                            data={"k": "5"}, follow_redirects=False)
-            page = client.get(r.headers["location"]).text
-            assets = re.findall(r'src="(/static_results/[^"]+)"', page)
-        else:
-            from flaca.benchhttp import run_http_flow
-            page, assets = run_http_flow(client, data)
+        assets = http_flow(client, data)
         for a in assets:
             client.get(a)
         dt = time.perf_counter() - t0
@@ -139,7 +143,7 @@ def main():
     ap.add_argument("--mp", type=float, default=12, help="image size in megapixels (default 12)")
     ap.add_argument("--k", type=int, default=5)
     ap.add_argument("--legacy", action="store_true", help="benchmark the pre-v2 engine")
-    ap.add_argument("--http", action="store_true", help="end to end through the web app")
+    ap.add_argument("--http", action="store_true", help="end to end through the current web app")
     ap.add_argument("--full-res", action="store_true", help="v2 only: analyze at full resolution")
     args = ap.parse_args()
 
@@ -149,7 +153,7 @@ def main():
         print(f"image: {os.path.relpath(path, ROOT)}  {im.size[0]}x{im.size[1]} "
               f"({im.size[0] * im.size[1] / 1e6:.1f} MP)")
     if args.http:
-        http_bench(path, args.legacy)
+        http_bench(path)
         return
     timer = Timer()
     if args.legacy:

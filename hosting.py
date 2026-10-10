@@ -15,7 +15,7 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from config import STATIC_DIR, TEMP_DIR
+from flaca.sessions import SessionStore
 
 TOKENS = {t.strip() for t in os.environ.get("FLACA_TOKENS", "").split(",") if t.strip()}
 ENABLE_MESH = os.environ.get("FLACA_ENABLE_MESH", "1") != "0"
@@ -23,6 +23,9 @@ MAX_AGE_SEC = int(os.environ.get("FLACA_MAX_AGE_MIN", "60")) * 60
 MAX_SESSIONS = int(os.environ.get("FLACA_MAX_SESSIONS", "20"))
 
 COOKIE_NAME = "flaca_token"
+
+# One session store for every tool (color analysis, annotator, ...)
+SESSIONS = SessionStore(max_per_kind=MAX_SESSIONS, max_age_sec=MAX_AGE_SEC)
 
 DENIED_PAGE = """
 <!doctype html><html><head><meta charset="utf-8"><title>FLACA - Access required</title></head>
@@ -70,6 +73,7 @@ def _trim(store: dict):
 
 
 def cleanup_once(stores=()):
+    from config import STATIC_DIR, TEMP_DIR
     cutoff = time.time() - MAX_AGE_SEC
     for d in (STATIC_DIR, TEMP_DIR):
         for name in os.listdir(d):
@@ -80,7 +84,10 @@ def cleanup_once(stores=()):
             except OSError:
                 pass
     for store in stores:
-        _trim(store)
+        if isinstance(store, SessionStore):
+            store.cleanup()
+        else:
+            _trim(store)
 
 
 async def cleanup_loop(stores=(), interval_sec=600):
@@ -91,8 +98,5 @@ async def cleanup_loop(stores=(), interval_sec=600):
 
 def register_heif():
     """Lets PIL open iPhone HEIC/HEIF photos if pillow-heif is installed."""
-    try:
-        from pillow_heif import register_heif_opener
-        register_heif_opener()
-    except ImportError:
-        pass
+    from flaca.io import register_heif as _register
+    _register()

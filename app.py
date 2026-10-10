@@ -1,14 +1,16 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
 from config import STATIC_DIR, TEMP_DIR
 from ui_templates import page_layout
-from config import active_bundles
+from flaca.sessions import SessionExpired
 import hosting
 
 # Import the routers
@@ -16,14 +18,40 @@ from routers import polygon, color, mesh_3d, annotator
 
 hosting.register_heif()
 
+# FLACA's own log (errors with tracebacks go here, users only see friendly messages)
+_log = logging.getLogger("flaca")
+if not _log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    _log.addHandler(_handler)
+    _log.setLevel(logging.INFO)
+
 @asynccontextmanager
 async def lifespan(app):
-    task = asyncio.create_task(hosting.cleanup_loop(stores=(active_bundles, annotator.sessions)))
+    task = asyncio.create_task(hosting.cleanup_loop(stores=(hosting.SESSIONS,)))
     yield
     task.cancel()
 
 app = FastAPI(title="Archaeological Image Analysis Suite", lifespan=lifespan)
 app.add_middleware(hosting.TokenMiddleware)
+
+
+@app.exception_handler(SessionExpired)
+async def session_expired(request: Request, exc: SessionExpired):
+    return JSONResponse({"error": "session_expired",
+                         "message": "This session has expired. Please upload the image again."}, status_code=410)
+
+
+@app.exception_handler(annotator.AnnotatorError)
+async def annotator_error(request: Request, exc):
+    return JSONResponse({"error": "bad_request", "message": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")})
+    return JSONResponse({"error": "bad_request", "message": "Some values are missing or invalid: " + ", ".join(fields)},
+                        status_code=400)
 
 # Mount Static Directories
 app.mount("/static_results", StaticFiles(directory=STATIC_DIR), name="static_results")

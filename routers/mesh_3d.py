@@ -1,18 +1,23 @@
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+import html
+import logging
 import os
 import uuid
 import json
 import shutil
 import numpy as np
 import cv2
-import trimesh
 from PIL import Image
 
-from config import TEMP_DIR, active_bundles
+from config import TEMP_DIR
+from flaca.io import ImageLoadError, open_image
+from flaca.mesh import MeshError, load_mesh, uv_coverage_mask
+from hosting import SESSIONS
 from ui_templates import page_layout
 
 router = APIRouter()
+log = logging.getLogger("flaca.mesh")
 
 @router.get("/mesh_upload", response_class=HTMLResponse)
 async def mesh_upload_page():
@@ -36,40 +41,19 @@ async def mesh_upload_page():
 @router.post("/api/process_mesh")
 async def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = File(...)):
     base_id = uuid.uuid4().hex
-    obj_filename = f"model_{base_id}.obj"
-    tex_filename = f"texture_{base_id}.png"
-    
-    obj_path = os.path.join(TEMP_DIR, obj_filename)
-    tex_path = os.path.join(TEMP_DIR, tex_filename)
-    
+    obj_path = os.path.join(TEMP_DIR, f"model_{base_id}.obj")
+    tex_path = os.path.join(TEMP_DIR, f"texture_{base_id}.png")
+
     with open(obj_path, "wb") as f: shutil.copyfileobj(obj_file.file, f)
     with open(tex_path, "wb") as f: shutil.copyfileobj(tex_file.file, f)
-        
+
     try:
-        mesh = trimesh.load(obj_path, force='mesh', process=False)
+        mesh = load_mesh(obj_path)
         total_area = float(mesh.area)
-        
-        tex_img = Image.open(tex_path).convert("RGBA")
-        tex_arr = np.array(tex_img)
+        tex_arr = np.array(open_image(tex_path).convert("RGBA"))
         h, w = tex_arr.shape[:2]
-        
-        if not hasattr(mesh.visual, 'uv') or mesh.visual.uv is None:
-            raise ValueError("The uploaded OBJ does not contain UV mapping coordinates.")
-            
-        uvs = mesh.visual.uv
-        faces = mesh.faces
-        
-        pixel_uvs = np.zeros_like(uvs)
-        pixel_uvs[:, 0] = uvs[:, 0] * w
-        pixel_uvs[:, 1] = (1.0 - uvs[:, 1]) * h
-        pixel_uvs = pixel_uvs.astype(np.int32)
-        
-        mask = np.zeros((h, w), dtype=np.uint8)
-        triangles = pixel_uvs[faces]
-        cv2.fillPoly(mask, triangles, 255)
-        
-        tex_arr[:, :, 3] = mask
-        
+        tex_arr[:, :, 3] = uv_coverage_mask(mesh, w, h)
+
         masked_tex_filename = f"masked_tex_{base_id}.png"
         masked_tex_path = os.path.join(TEMP_DIR, masked_tex_filename)
         Image.fromarray(tex_arr).save(masked_tex_path)
@@ -77,69 +61,59 @@ async def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = 
         meta = {"area_m2": total_area, "obj_path": obj_path}
         with open(masked_tex_path + ".json", "w") as f:
             json.dump(meta, f)
-            
+
         return RedirectResponse(url=f"/color_analysis?preprocessed={masked_tex_filename}", status_code=303)
-        
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return page_layout(f"<h3>❌ Mesh Processing Error</h3><p>{str(e)}</p>")
+    except (MeshError, ImageLoadError) as e:
+        return page_layout(f"<h3>❌ Mesh Processing Error</h3><p>{html.escape(str(e))}</p>")
+    except Exception:
+        log.exception("mesh processing failed")
+        return page_layout("<h3>❌ Mesh Processing Error</h3><p>The model or texture could not be processed.</p>")
 
 @router.post("/api/export_mesh_result")
 async def export_mesh_result(bundle_id: str = Form(...)):
-    sess = active_bundles.get(bundle_id)
+    sess = SESSIONS.get(bundle_id, "color")
     if not sess: return JSONResponse({"error": "Session expired"}, 400)
-    
-    bundle = sess["bundle"]
-    h, w = bundle.original_shape
-    
-    valid_mask_flat = bundle.valid_mask
-    pixel_cluster_ids = bundle.cluster_labels[bundle.pixel_to_bin_idx]
-    
-    full_cluster_ids = np.full(valid_mask_flat.shape, -1, dtype=np.int32)
-    full_cluster_ids[valid_mask_flat] = pixel_cluster_ids
-    mask_2d = full_cluster_ids.reshape(h, w)
-    
-    # 1. Generate "All Colors" Texture
+
+    an = sess["analysis"]
+    if "obj_path" not in sess:
+        try:
+            with open(sess["source_path"] + ".json") as f:
+                sess["obj_path"] = json.load(f).get("obj_path")
+        except (OSError, ValueError):
+            return JSONResponse({"error": "This analysis did not come from a 3D model."}, 400)
+    labels = an.labels
+    h, w = labels.shape
+
+    # 1. "All colors" texture, 2. one transparent texture per cluster
     clustered_img_all = np.zeros((h, w, 4), dtype=np.uint8)
-    
     cluster_info = {}
-    
-    for k in range(bundle.cfg.n_clusters):
-        if k in bundle.clusters:
-            color_rgb = bundle.clusters[k]['rgb']
-            
-            # Add to the "All" map
-            clustered_img_all[mask_2d == k] = [*color_rgb, 255]
-            
-            # 2. Generate Individual Transparent Textures for EACH Bucket
-            single_img = np.zeros((h, w, 4), dtype=np.uint8)
-            single_img[mask_2d == k] = [*color_rgb, 255]
-            
-            single_filename = f"tex_{bundle_id}_c{k}.png"
-            cv2.imwrite(os.path.join(TEMP_DIR, single_filename), cv2.cvtColor(single_img, cv2.COLOR_RGBA2BGRA))
-            
-            cluster_info[k] = {
-                "label": bundle.clusters[k]['label'],
-                "percent": bundle.clusters[k]['percent'],
-                "color": '#%02x%02x%02x' % tuple(color_rgb),
-                "url": f"/temp_uploads/{single_filename}"
-            }
-            
+    for c in an.clusters:
+        sel = labels == c.index
+        clustered_img_all[sel] = [*c.rgb, 255]
+        single_img = np.zeros((h, w, 4), dtype=np.uint8)
+        single_img[sel] = [*c.rgb, 255]
+        single_filename = f"tex_{bundle_id}_c{c.index}.png"
+        cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, single_filename)), cv2.cvtColor(single_img, cv2.COLOR_RGBA2BGRA))
+        cluster_info[c.index] = {
+            "label": c.label,
+            "percent": c.percent,
+            "color": c.hex,
+            "url": f"/temp_uploads/{single_filename}"
+        }
+
     tex_all_filename = f"tex_{bundle_id}_all.png"
-    cv2.imwrite(os.path.join(TEMP_DIR, tex_all_filename), cv2.cvtColor(clustered_img_all, cv2.COLOR_RGBA2BGRA))
-    
-    # Save texture references to session
+    cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, tex_all_filename)), cv2.cvtColor(clustered_img_all, cv2.COLOR_RGBA2BGRA))
+
     sess["mesh_textures"] = {
         "all": f"/temp_uploads/{tex_all_filename}",
         "original": f"/temp_uploads/{os.path.basename(sess['source_path'])}",
         "clusters": cluster_info
     }
-    
     return RedirectResponse(url=f"/view_mesh/{bundle_id}", status_code=303)
 
 @router.get("/view_mesh/{bundle_id}", response_class=HTMLResponse)
 async def view_mesh(bundle_id: str):
-    sess = active_bundles.get(bundle_id)
+    sess = SESSIONS.get(bundle_id, "color")
     if not sess or "mesh_textures" not in sess: 
         return HTMLResponse("Session Expired or 3D data not found. Please recalculate.")
     
@@ -150,8 +124,7 @@ async def view_mesh(bundle_id: str):
     area_m2 = None
     if os.path.exists(sess["source_path"] + ".json"):
         with open(sess["source_path"] + ".json", "r") as f:
-            meta = json.load(f)
-            area_m2 = meta.get("area_m2")
+            area_m2 = json.load(f).get("area_m2")
 
     # Generate UI Buttons for Buckets
     ui_buttons = f"""

@@ -42,3 +42,31 @@ def test_public_api_matches_golden(case_id):
     assert seg.total_valid_pixels == golden["total_valid_pixels"]
     problems = compare_clusters(golden["clusters"], got)
     assert not problems, f"{case_id}: " + "; ".join(problems)
+
+
+def run_pipeline(image_name, mode, p):
+    """Runs a case through the v2 pipeline API (flaca.pipeline / flaca.color)."""
+    from flaca.color import analyze_histogram, color_histogram
+    from flaca.params import ColorParams
+    from flaca.pipeline import run_analysis
+    w = {f"weight_{f}": p["weights"].get(f, 0.0) for f in ("L", "a", "b", "C", "h")}
+    params = ColorParams(k=p["k"], L_thresh=p["L_thresh"], C_thresh=p["C_thresh"], ab_step=p["ab_step"],
+                         random_seed=p["seed"], shrink_img=p["shrink_img"], **w)
+    path = os.path.join(DATA_DIR, image_name)
+    if mode == "file":
+        result = run_analysis(path, params).result
+    else:
+        rgb = np.array(Image.open(path).convert("RGB")).reshape(-1, 3)
+        result = analyze_histogram(color_histogram(rgb, keep_inverse=False), params)
+    return [{"label": c.label, "percent": c.percent, "rgb": list(c.rgb)} for c in result.clusters], result
+
+
+@pytest.mark.parametrize("case_id", sorted(CASES))
+def test_pipeline_matches_golden(case_id):
+    image_name, mode, pset = CASES[case_id]
+    golden = GOLDEN["cases"][case_id]
+    got, result = run_pipeline(image_name, mode, PARAM_SETS[pset])
+    assert result.total == golden["total_valid_pixels"]
+    assert result.bins.n == golden["n_bins"]
+    problems = compare_clusters(golden["clusters"], got)
+    assert not problems, f"{case_id}: " + "; ".join(problems)

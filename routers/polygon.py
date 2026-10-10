@@ -1,73 +1,31 @@
 from fastapi import APIRouter, File, Form, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-import numpy as np
-import cv2
-import io
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 import json
 import os
 import uuid
 
 from config import TEMP_DIR
+from flaca.cutout import cut_polygons, parse_color
+from flaca.io import ImageLoadError, encode_png, load_picture
 from ui_templates import page_layout
 
 router = APIRouter()
 
-def cut_polygons_from_image_bytes(image_bytes: bytes, polygons, background=None, export_alpha=True, crop_to_poly=False):
-    """
-    Processes the image with polygon masking, background replacement, and optional cropping.
-    """
-    arr = np.frombuffer(image_bytes, np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError("Failed to decode image")
-    
-    h, w = img.shape[:2]
-    
-    mask = np.zeros((h, w), dtype=np.uint8)
-    pts_list = []
-    all_points = []
-    
-    for poly in polygons:
-        if len(poly) >= 3:
-            pts = np.array(poly, np.int32).reshape((-1, 1, 2))
-            pts_list.append(pts)
-            all_points.append(pts)
-    
-    if pts_list:
-        cv2.fillPoly(mask, pts_list, 255)
 
-    if crop_to_poly and all_points:
-        combined_pts = np.concatenate(all_points)
-        x, y, w_rect, h_rect = cv2.boundingRect(combined_pts)
-        
-        padding = 10
-        x = max(0, x - padding)
-        y = max(0, y - padding)
-        w_rect = min(w - x, w_rect + 2*padding)
-        h_rect = min(h - y, h_rect + 2*padding)
-        
-        img = img[y:y+h_rect, x:x+w_rect]
-        mask = mask[y:y+h_rect, x:x+w_rect]
-    
-    if background is None:
-        background = (255, 255, 255) 
-    
-    bg_img = np.zeros_like(img)
-    bg_img[:] = background
-    
-    mask_bool = mask.astype(bool)
-    combined_img = bg_img.copy()
-    combined_img[mask_bool] = img[mask_bool]
-    
-    if export_alpha:
-        b, g, r = cv2.split(combined_img)
-        alpha = mask.copy()
-        out = cv2.merge((b, g, r, alpha))
-    else:
-        out = combined_img
-    
-    is_success, buffer = cv2.imencode(".png", out)
-    return buffer.tobytes(), "image/png"
+def cut_polygons_from_image_bytes(image_bytes: bytes, polygons, background=(255, 255, 255), export_alpha=True,
+                                  crop_to_poly=False):
+    """Masks the image with the polygons, fills the background (RGB tuple) and optionally crops."""
+    rgb = load_picture(image_bytes).rgb
+    out = cut_polygons(rgb, polygons, background=background, export_alpha=export_alpha, crop_to_poly=crop_to_poly)
+    return encode_png(out), "image/png"
+
+
+def _parse_meta(meta):
+    try:
+        m = json.loads(meta)
+    except (TypeError, ValueError):
+        m = {}
+    return m if isinstance(m, dict) else {}
 
 @router.get("/polygon_cutter", response_class=HTMLResponse)
 async def polygon_cutter_page():
@@ -156,18 +114,24 @@ async def polygon_cutter_page():
 
 @router.post("/api/process_cut_download")
 async def process_cut_download(image: UploadFile = File(...), meta: str = Form(...)):
-    m = json.loads(meta); alpha = m.get("alpha", True); crop = m.get("crop", False)
-    try: r,g,b = [int(x) for x in m.get("background","255,255,255").split(",")]; bg=(b,g,r)
-    except: bg=(255,255,255)
-    b_out, mime = cut_polygons_from_image_bytes(await image.read(), m.get("polygons",[]), background=bg, export_alpha=alpha, crop_to_poly=crop)
-    return StreamingResponse(io.BytesIO(b_out), media_type=mime)
+    m = _parse_meta(meta)
+    try:
+        b_out, mime = cut_polygons_from_image_bytes(await image.read(), m.get("polygons", []),
+                                                    background=parse_color(m.get("background", "255,255,255")),
+                                                    export_alpha=m.get("alpha", True), crop_to_poly=m.get("crop", False))
+    except ImageLoadError as e:
+        return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
+    return Response(b_out, media_type=mime)
 
 @router.post("/api/process_cut_and_store")
 async def process_cut_and_store(image: UploadFile = File(...), meta: str = Form(...)):
-    m = json.loads(meta); crop = m.get("crop", False)
-    try: r,g,b = [int(x) for x in m.get("background","255,255,255").split(",")]; bg=(b,g,r)
-    except: bg=(255,255,255)
-    b_out, _ = cut_polygons_from_image_bytes(await image.read(), m.get("polygons",[]), background=bg, export_alpha=True, crop_to_poly=crop)
+    m = _parse_meta(meta)
+    try:
+        b_out, _ = cut_polygons_from_image_bytes(await image.read(), m.get("polygons", []),
+                                                 background=parse_color(m.get("background", "255,255,255")),
+                                                 export_alpha=True, crop_to_poly=m.get("crop", False))
+    except ImageLoadError as e:
+        return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     fname = f"cut_{uuid.uuid4().hex}.png"
     with open(os.path.join(TEMP_DIR, fname), "wb") as f: f.write(b_out)
     return JSONResponse({"filename": fname})

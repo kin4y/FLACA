@@ -1,20 +1,22 @@
-import os
-import io
-import uuid
-import numpy as np
-import cv2
-from PIL import Image, ImageEnhance, ImageFilter
-from fastapi import APIRouter, UploadFile, File
-from fastapi.responses import HTMLResponse, StreamingResponse
-from skimage.color import rgb2lab, lab2rgb
-from ColorClassifier_manual import ColorSegmenter, AnalysisConfig
-from fpdf import FPDF
 import base64
+import binascii
+
+import cv2
+import numpy as np
+from fastapi import APIRouter, File, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel
+
+from flaca.annotate import (apply_adjustments, clean_adjustments, composite, distance_map, hex_to_rgb, image_lab,
+                            render_views, sample_color, working_copy)
+from flaca.color import analyze_histogram, color_histogram, rgb_hex
+from flaca.io import ImageLoadError, encode_jpeg, encode_png, open_image
+from flaca.params import ColorParams, ParamError
+from flaca.report import annotator_pdf
+from flaca.sessions import SessionExpired
+from hosting import SESSIONS
 
 router = APIRouter(prefix="/annotator")
-
-# In-memory session storage
-sessions = {}
 
 # --- HTML TEMPLATE ---
 HTML_TEMPLATE = """
@@ -201,10 +203,32 @@ HTML_TEMPLATE = """
         window.addEventListener('resize', resizeCanvas); resizeCanvas();
         function loop() { draw(); requestAnimationFrame(loop); } requestAnimationFrame(loop);
 
+        // Every server call goes through api(): it reports expired sessions and errors instead of failing silently
+        async function api(path, payload, isForm) {
+            const opts = isForm ? { method: 'POST', body: payload } : (payload === undefined ? {} : { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+            const res = await fetch(path, opts);
+            let data = null; try { data = await res.json(); } catch (e) {}
+            if (!res.ok || (data && data.error)) {
+                const msg = (data && data.message) || 'Something went wrong. Please try again.';
+                setStatus(msg); if (data && data.error === 'session_expired') { sid = null; alert(msg); }
+                throw new Error(msg);
+            }
+            return data;
+        }
+        function showImage(b64) {
+            originalImg = new Image(); originalImg.src = 'data:image/jpeg;base64,' + b64;
+            originalImg.onload = () => { zoom = Math.min(mainCanvas.width/originalImg.width, mainCanvas.height/originalImg.height)*0.9; panX = mainCanvas.width/2; panY = mainCanvas.height/2; updateMask(); setStatus("Ready"); };
+        }
         document.getElementById('file-input').onchange = async (e) => {
             const formData = new FormData(); formData.append('file', e.target.files[0]); setStatus("Uploading...");
-            const res = await fetch('/annotator/upload', { method: 'POST', body: formData }); const data = await res.json(); sid = data.sid; originalImg.src = 'data:image/jpeg;base64,' + data.image;
-            originalImg.onload = () => { zoom = Math.min(mainCanvas.width/originalImg.width, mainCanvas.height/originalImg.height)*0.9; panX = mainCanvas.width/2; panY = mainCanvas.height/2; updateMask(); setStatus("Ready"); };
+            const data = await api('/annotator/upload', formData, true); sid = data.sid; showImage(data.image);
+            document.getElementById('layer-list').innerHTML = ''; document.getElementById('cluster-results').innerHTML = '';
+        };
+        document.getElementById('project-input').onchange = async (e) => {
+            const f = e.target.files[0]; if (!f) return; setStatus("Loading project...");
+            let proj; try { proj = JSON.parse(await f.text()); } catch (err) { setStatus("This file is not a FLACA project."); return; }
+            const data = await api('/annotator/import_project', proj); sid = data.sid; showImage(data.image);
+            renderLayers(data.layers); renderClusters(data.clusters || []); e.target.value = '';
         };
 
         mainCanvas.onwheel = (e) => {
@@ -238,8 +262,7 @@ HTML_TEMPLATE = """
                 wl: document.getElementById('wl-slider').value, wa: document.getElementById('wa-slider').value, wb: document.getElementById('wb-slider').value,
                 adjs: adjs
             };
-            const res = await fetch('/annotator/process', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(params) });
-            const data = await res.json(); const visImg = new Image(); visImg.src = 'data:image/jpeg;base64,' + data.vis; visImg.onload = () => { originalImg = visImg; };
+            const data = await api('/annotator/process', params); const visImg = new Image(); visImg.src = 'data:image/jpeg;base64,' + data.vis; visImg.onload = () => { originalImg = visImg; };
             updateMini(heatCanvas, data.heat); updateMini(maskCanvas, data.mask);
         }
 
@@ -247,31 +270,38 @@ HTML_TEMPLATE = """
 
         async function sampleColor(e) {
             const w = originalImg.width * zoom, h = originalImg.height * zoom; const ix = (mouseX - (panX - w/2)) / zoom, iy = (mouseY - (panY - h/2)) / zoom;
-            const res = await fetch('/annotator/sample', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ sid, x: Math.round(ix), y: Math.round(iy), brush: document.getElementById('brush-slider').value }) });
-            const data = await res.json(); document.getElementById('color-picker').value = data.hex; document.getElementById('hex-label').innerText = data.hex; updateMask();
+            const data = await api('/annotator/sample', { sid, x: Math.round(ix), y: Math.round(iy), brush: document.getElementById('brush-slider').value }); document.getElementById('color-picker').value = data.hex; document.getElementById('hex-label').innerText = data.hex; updateMask();
         }
 
         async function saveLayer() {
             const name = document.getElementById('layer-name').value; if (!name) return alert("Enter name");
-            const res = await fetch('/annotator/save', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ sid, name }) });
-            const data = await res.json(); renderLayers(data.layers);
+            const data = await api('/annotator/save', { sid, name }); renderLayers(data.layers);
         }
 
+        function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+        function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
         function renderLayers(layers) {
             const list = document.getElementById('layer-list'); list.innerHTML = '<h6 class="text-secondary mt-3">SAVED CATEGORIES</h6>';
             for (const [name, data] of Object.entries(layers)) {
-                const item = document.createElement('div'); item.className = 'layer-item';
-                item.innerHTML = `<div class="layer-header" onclick="this.nextElementSibling.classList.toggle('d-none')"><span>${name}</span><span class="badge bg-primary">${data.total_pct.toFixed(2)}%</span></div>
-                    <div class="sub-list d-none">${data.subs.map((s, i) => `<div class="sub-item"><input type="checkbox" ${s.active ? 'checked' : ''} onchange="toggleSub('${name}', ${i})"><div style="background:${s.hex}; width:12px; height:12px;"></div><input class="sub-name-input" value="${s.label || s.hex}" onchange="renameSub('${name}', ${i}, this.value)"><span class="ms-auto">${s.pct.toFixed(2)}%</span></div>`).join('')}<img src="data:image/png;base64,${data.mask}" class="mt-2 w-100 rounded"></div>`;
-                list.appendChild(item);
+                const item = el('div', 'layer-item');
+                const head = el('div', 'layer-header'); head.append(el('span', '', name), el('span', 'badge bg-primary', data.total_pct.toFixed(2) + '%'));
+                const subs = el('div', 'sub-list d-none'); head.onclick = () => subs.classList.toggle('d-none');
+                data.subs.forEach((s, i) => {
+                    const row = el('div', 'sub-item');
+                    const cb = el('input'); cb.type = 'checkbox'; cb.checked = s.active; cb.onchange = () => toggleSub(name, i);
+                    const sw = el('div'); sw.style.cssText = `background:${s.hex}; width:12px; height:12px;`;
+                    const inp = el('input', 'sub-name-input'); inp.value = s.label || s.hex; inp.onchange = () => renameSub(name, i, inp.value);
+                    row.append(cb, sw, inp, el('span', 'ms-auto', s.pct.toFixed(2) + '%')); subs.append(row);
+                });
+                const img = el('img', 'mt-2 w-100 rounded'); img.src = 'data:image/png;base64,' + data.mask; subs.append(img);
+                item.append(head, subs); list.appendChild(item);
             }
         }
 
-        async function toggleSub(category, index) { const res = await fetch('/annotator/toggle_sublayer', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ sid, category, index }) }); const data = await res.json(); renderLayers(data.layers); updateMask(); }
-        async function renameSub(category, index, newName) { await fetch('/annotator/rename_sublayer', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ sid, category, index, name: newName }) }); }
+        async function toggleSub(category, index) { const data = await api('/annotator/toggle_sublayer', { sid, category, index }); renderLayers(data.layers); updateMask(); }
+        async function renameSub(category, index, newName) { await api('/annotator/rename_sublayer', { sid, category, index, name: newName }); }
         async function runClustering() {
-            const res = await fetch('/annotator/cluster', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ sid, k: document.getElementById('k-val').value, l: document.getElementById('l-thresh').value, c: document.getElementById('c-thresh').value, ab: document.getElementById('ab-step').value }) });
-            const data = await res.json(); renderClusters(data.clusters);
+            const data = await api('/annotator/cluster', { sid, k: document.getElementById('k-val').value, l: document.getElementById('l-thresh').value, c: document.getElementById('c-thresh').value, ab: document.getElementById('ab-step').value }); renderClusters(data.clusters);
         }
         function renderClusters(clusters) {
             const resDiv = document.getElementById('cluster-results'); resDiv.innerHTML = '';
@@ -279,14 +309,14 @@ HTML_TEMPLATE = """
         }
 
         async function previewReport() {
-            const res = await fetch('/annotator/report_data?sid=' + sid); const data = await res.json();
+            const data = await api('/annotator/report_data?sid=' + sid);
             const body = document.getElementById('report-preview-body');
             body.innerHTML = `<div class="row mb-5"><div class="col-md-6 text-center"><h6>Original</h6><img src="data:image/jpeg;base64,${data.original}" class="w-100 rounded"></div><div class="col-md-6 text-center"><h6>Adjusted</h6><img src="data:image/jpeg;base64,${data.adjusted}" class="w-100 rounded"></div></div>`;
-            data.layers.forEach(layer => { body.innerHTML += `<div class="mb-5 p-4 border border-secondary rounded bg-dark shadow"><div class="d-flex justify-content-between mb-3"><h4 class="m-0 text-info fw-bold">${layer.name}</h4><span class="badge bg-primary fs-5">${layer.total_pct.toFixed(2)}% Area</span></div><div class="row"><div class="col-md-7"><img src="data:image/jpeg;base64,${layer.image}" class="w-100 rounded border border-secondary" style="background:white;"></div><div class="col-md-5"><ul class="list-unstyled">${layer.subs.map(s => `<li><div class="d-flex align-items-center gap-2 mb-2"><div style="background:${s.hex}; width:15px; height:15px;"></div><span><b>${s.label || s.hex}</b>: ${s.pct.toFixed(2)}%</span></div></li>`).join('')}</ul></div></div></div>`; });
+            data.layers.forEach(layer => { body.innerHTML += `<div class="mb-5 p-4 border border-secondary rounded bg-dark shadow"><div class="d-flex justify-content-between mb-3"><h4 class="m-0 text-info fw-bold">${esc(layer.name)}</h4><span class="badge bg-primary fs-5">${layer.total_pct.toFixed(2)}% Area</span></div><div class="row"><div class="col-md-7"><img src="data:image/jpeg;base64,${layer.image}" class="w-100 rounded border border-secondary" style="background:white;"></div><div class="col-md-5"><ul class="list-unstyled">${layer.subs.map(s => `<li><div class="d-flex align-items-center gap-2 mb-2"><div style="background:${s.hex}; width:15px; height:15px;"></div><span><b>${esc(s.label || s.hex)}</b>: ${s.pct.toFixed(2)}%</span></div></li>`).join('')}</ul></div></div></div>`; });
             new bootstrap.Modal('#previewModal').show();
         }
 
-        async function exportProject() { const res = await fetch('/annotator/export_project?sid=' + sid); const data = await res.json(); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], {type:'application/json'})); a.download = `flaca_project.json`; a.click(); }
+        async function exportProject() { const data = await api('/annotator/export_project?sid=' + sid); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], {type:'application/json'})); a.download = `flaca_project.json`; a.click(); }
         function downloadPDF() { window.open('/annotator/report?sid=' + sid, '_blank'); }
         function setStatus(msg) { document.getElementById('status-msg').innerText = msg; }
         function resetAdjustments() { document.querySelectorAll('.adj-slider').forEach(s => { s.value = 1.0; s.dispatchEvent(new Event('input')); }); updateMask(); }
@@ -300,185 +330,234 @@ HTML_TEMPLATE = """
 
 # --- BACKEND LOGIC ---
 
+class SidReq(BaseModel):
+    sid: str = ""
+
+
+class ProcessReq(SidReq):
+    hex: str = "#3498db"
+    thr: float = 10.0
+    light: bool = False
+    wl: float = 1.0
+    wa: float = 1.0
+    wb: float = 1.0
+    adjs: dict = {}
+
+
+class SaveReq(SidReq):
+    name: str
+
+
+class SubReq(SidReq):
+    category: str
+    index: int
+
+
+class RenameReq(SubReq):
+    name: str = ""
+
+
+class SampleReq(SidReq):
+    x: float
+    y: float
+    brush: float = 15
+
+
+class ClusterReq(SidReq):
+    k: int = 5
+    l: float = 10.0
+    c: float = 6.0
+    ab: float = 1.0
+
+
+class AnnotatorError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message, self.status = message, status
+
+
+def get_session(sid):
+    sess = SESSIONS.get(sid, "annotator")
+    if sess is None:
+        raise SessionExpired(sid)
+    return sess
+
+
+def to_b64_jpg(img):
+    return base64.b64encode(encode_jpeg(img, 95)).decode()
+
+
+def to_b64_png(arr):
+    return base64.b64encode(encode_png(arr)).decode()
+
+
+def sub_meta(s):
+    return {"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'],
+            "params": s['params']}
+
+
+def ui_layers(sess):
+    out = {}
+    shape = sess['raw_orig'].shape[:2]
+    for name, layer in sess['layers'].items():
+        comp = composite(layer)
+        if comp is None:
+            comp = np.zeros(shape, bool)
+        out[name] = {"total_pct": float(comp.mean() * 100), "mask": to_b64_png((comp * 255).astype(np.uint8)),
+                     "subs": [sub_meta(s) for s in layer['subs']]}
+    return out
+
+
+def new_session(arr, layers=None, adjs=None, clusters=None):
+    return SESSIONS.new("annotator", raw_orig=arr, raw_adj=arr, lab=image_lab(arr), layers=layers or {},
+                        adjs=adjs or {}, clusters=clusters or [], last_mask=None, last_hex="#3498db",
+                        last_tol=10, last_weights=(1.0, 1.0, 1.0))
+
+
 @router.get("", response_class=HTMLResponse)
 async def index(): return HTML_TEMPLATE
 
-def apply_adjustments(arr, adjs):
-    img = Image.fromarray(arr)
-    img = ImageEnhance.Brightness(img).enhance(adjs.get('bri', 1.0))
-    img = ImageEnhance.Contrast(img).enhance(adjs.get('con', 1.0))
-    img = ImageEnhance.Color(img).enhance(adjs.get('sat', 1.0))
-    
-    cv_img = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-    if adjs.get('hue', 0) != 0:
-        hsv = cv2.cvtColor(cv_img, cv2.COLOR_BGR2HSV).astype(np.float32)
-        hsv[:,:,0] = (hsv[:,:,0] + adjs['hue']) % 180
-        cv_img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-    if adjs.get('gam', 1.0) != 1.0:
-        table = np.array([((i / 255.0) ** (1.0/adjs['gam'])) * 255 for i in np.arange(0, 256)]).astype("uint8")
-        cv_img = cv2.LUT(cv_img, table)
-    if adjs.get('blu', 0) > 0:
-        k = int(adjs['blu']) * 2 + 1; cv_img = cv2.GaussianBlur(cv_img, (k, k), 0)
-    if adjs.get('tem', 0) != 0 or adjs.get('tin', 0) != 0:
-        b, g, r = cv2.split(cv_img.astype(np.float32)); r += adjs.get('tem', 0); b -= adjs.get('tem', 0); g += adjs.get('tin', 0)
-        cv_img = cv2.merge([np.clip(b,0,255), np.clip(g,0,255), np.clip(r,0,255)]).astype(np.uint8)
-    if adjs.get('den', 0) > 0:
-        cv_img = cv2.fastNlMeansDenoisingColored(cv_img, None, adjs['den'], adjs['den'], 7, 21)
-        
-    return cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
 
 @router.post("/upload")
 async def upload(file: UploadFile = File(...)):
-    sid = str(uuid.uuid4()); contents = await file.read(); img = Image.open(io.BytesIO(contents)).convert('RGB')
-    if max(img.size) > 1000: img.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
-    arr = np.array(img)
-    sessions[sid] = {"raw_orig": arr, "raw_adj": arr, "lab": rgb2lab(arr/255.0), "layers": {}, "adjs": {}, "clusters": [], "last_mask": None, "last_hex": "#3498db"}
-    _, b = cv2.imencode(".jpg", cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
-    return {"sid": sid, "image": base64.b64encode(b).decode()}
+    try:
+        arr = working_copy(open_image(await file.read()))
+    except ImageLoadError as e:
+        return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
+    sess = new_session(arr)
+    return {"sid": sess.id, "image": to_b64_jpg(arr)}
+
 
 @router.post("/process")
-async def process(data: dict):
-    sid = data['sid']; sess = sessions.get(sid); adjs = data.get('adjs', {}); sess['adjs'] = adjs
-    sess['raw_adj'] = apply_adjustments(sess['raw_orig'], adjs); sess['lab'] = rgb2lab(sess['raw_adj'] / 255.0)
-    h = data['hex'].lstrip('#'); t_rgb = np.array([int(h[i:i+2], 16) for i in (0, 2, 4)])
-    t_lab = rgb2lab(t_rgb.reshape(1, 1, 3) / 255.0).flatten()
-    wl, wa, wb = float(data.get('wl', 1)), float(data.get('wa', 1)), float(data.get('wb', 1))
-    diff = sess['lab'] - t_lab
-    dist = np.sqrt((wl * (diff[:,:,0]**2)) + (wa * (diff[:,:,1]**2)) + (wb * (diff[:,:,2]**2)))
-    mask = dist <= float(data['thr']); sess.update({"last_mask": mask, "last_hex": data['hex'], "last_tol": data['thr'], "last_weights": (wl, wa, wb)})
-    if data['light']: out = sess['raw_adj'].copy()
-    else:
-        out = (sess['raw_adj'] * (0.3 + 0.7 * (np.clip(1.0 - dist/100, 0, 1)**2))[:, :, np.newaxis]).astype(np.uint8)
-        if np.any(mask):
-            kernel = np.ones((3,3), np.uint8); edge = mask ^ cv2.erode(mask.astype(np.uint8), kernel).astype(bool); out[edge] = [255, 255, 255]
-    p_stat = np.clip(1.0 - dist/100, 0, 1)**3
-    heat = (np.full_like(sess['raw_adj'], 255) * (1.0 - p_stat)[:,:,np.newaxis] + t_rgb * p_stat[:,:,np.newaxis]).astype(np.uint8)
-    iso = np.where(mask[:,:,None], sess['raw_adj'], 255).astype(np.uint8)
-    def to_b64(img): return base64.b64encode(cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))[1]).decode()
-    return {"vis": to_b64(out), "heat": to_b64(heat), "mask": to_b64(iso)}
+async def process(req: ProcessReq):
+    sess = get_session(req.sid)
+    adjs = clean_adjustments(req.adjs)
+    sess['adjs'] = adjs
+    sess['raw_adj'] = apply_adjustments(sess['raw_orig'], adjs)
+    sess['lab'] = image_lab(sess['raw_adj'])
+    try:
+        t_rgb = hex_to_rgb(req.hex)
+    except ValueError as e:
+        raise AnnotatorError(str(e))
+    dist = distance_map(sess['lab'], t_rgb, req.wl, req.wa, req.wb)
+    mask = dist <= req.thr
+    sess.update({"last_mask": mask, "last_hex": req.hex, "last_tol": req.thr, "last_weights": (req.wl, req.wa, req.wb)})
+    vis, heat, iso = render_views(sess['raw_adj'], dist, mask, t_rgb, req.light)
+    return {"vis": to_b64_jpg(vis), "heat": to_b64_jpg(heat), "mask": to_b64_jpg(iso)}
+
 
 @router.post("/save")
-async def save_layer(data: dict):
-    sess = sessions.get(data['sid']); name = data['name']; mask = sess['last_mask']
-    sub = {"mask": mask, "hex": sess['last_hex'], "pct": (np.sum(mask)/mask.size)*100, "thr": sess['last_tol'], "active": True, "label": f"Selection {len(sess['layers'].get(name, {'subs':[]})['subs'])+1}", "params": {"weights": sess['last_weights']}}
-    if name in sess['layers']: sess['layers'][name]['subs'].append(sub)
-    else: sess['layers'][name] = {"subs": [sub]}
-    ui_layers = {}
-    for n, d in sess['layers'].items():
-        comp = np.zeros(sess['raw_adj'].shape[:2], dtype=bool)
-        for s in d['subs']: 
-            if s.get('active', True): comp = np.logical_or(comp, s['mask'])
-        ui_layers[n] = {"total_pct": (np.sum(comp)/comp.size)*100, "mask": base64.b64encode(cv2.imencode(".png", (comp*255).astype(np.uint8))[1]).decode(), "subs": [{"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'], "params": s['params']} for s in d['subs']]}
-    return {"layers": ui_layers}
+async def save_layer(req: SaveReq):
+    sess = get_session(req.sid)
+    mask = sess['last_mask']
+    if mask is None:
+        raise AnnotatorError("Pick a color first, then save the selection.")
+    name = req.name.strip()
+    if not name:
+        raise AnnotatorError("Enter a name for the category.")
+    subs = sess['layers'].setdefault(name, {"subs": []})['subs']
+    subs.append({"mask": mask, "hex": sess['last_hex'], "pct": float(mask.mean() * 100), "thr": sess['last_tol'],
+                 "active": True, "label": f"Selection {len(subs) + 1}", "params": {"weights": sess['last_weights']}})
+    return {"layers": ui_layers(sess)}
+
+
+def _sub(sess, req):
+    layer = sess['layers'].get(req.category)
+    if layer is None or not 0 <= req.index < len(layer['subs']):
+        raise AnnotatorError("This selection no longer exists.")
+    return layer['subs'][req.index]
+
 
 @router.post("/toggle_sublayer")
-async def toggle_sub(data: dict):
-    sess = sessions.get(data['sid']); cat = data['category']; idx = data['index']
-    sess['layers'][cat]['subs'][idx]['active'] = not sess['layers'][cat]['subs'][idx]['active']
-    ui_layers = {}
-    for n, d in sess['layers'].items():
-        comp = np.zeros(sess['raw_adj'].shape[:2], dtype=bool)
-        for s in d['subs']: 
-            if s.get('active', True): comp = np.logical_or(comp, s['mask'])
-        ui_layers[n] = {"total_pct": (np.sum(comp)/comp.size)*100, "mask": base64.b64encode(cv2.imencode(".png", (comp*255).astype(np.uint8))[1]).decode(), "subs": [{"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'], "params": s['params']} for s in d['subs']]}
-    return {"layers": ui_layers}
+async def toggle_sub(req: SubReq):
+    sess = get_session(req.sid)
+    s = _sub(sess, req)
+    s['active'] = not s['active']
+    return {"layers": ui_layers(sess)}
+
 
 @router.post("/rename_sublayer")
-async def rename_sub(data: dict):
-    sess = sessions.get(data['sid']); sess['layers'][data['category']]['subs'][data['index']]['label'] = data['name']
+async def rename_sub(req: RenameReq):
+    sess = get_session(req.sid)
+    _sub(sess, req)['label'] = req.name
     return {"status": "ok"}
 
+
 @router.post("/sample")
-async def sample(data: dict):
-    sess = sessions.get(data['sid']); x, y, b = data['x'], data['y'], int(data['brush']); h, w = sess['raw_adj'].shape[:2]; bh = b // 2
-    reg = sess['raw_adj'][max(0, y-bh):min(h, y+bh+1), max(0, x-bh):min(w, x+bh+1)]
-    if reg.size == 0: return {"hex": sess['last_hex']}
-    return {"hex": '#%02x%02x%02x' % tuple(np.mean(reg, axis=(0,1)).astype(np.uint8))}
+async def sample(req: SampleReq):
+    sess = get_session(req.sid)
+    c = sample_color(sess['raw_adj'], int(round(req.x)), int(round(req.y)), req.brush)
+    if c is None:
+        return {"hex": sess['last_hex']}
+    return {"hex": rgb_hex(c)}
+
 
 @router.post("/cluster")
-async def cluster(data: dict):
-    sess = sessions.get(data['sid']); cfg = AnalysisConfig(n_clusters=int(data['k']), L_thresh=float(data['l']), C_thresh=float(data['c']), ab_step=float(data['ab'])); seg = ColorSegmenter(config=cfg, raw_rgb=sess['raw_adj'].reshape(-1, 3)); seg.run_clustering()
-    results = [{"label": v['label'], "percent": v['percent'], "hex": '#%02x%02x%02x' % tuple(v['rgb'])} for k, v in seg.clusters.items()]
-    sess['clusters'] = results; return {"clusters": results}
+async def cluster(req: ClusterReq):
+    sess = get_session(req.sid)
+    try:
+        params = ColorParams(k=req.k, L_thresh=req.l, C_thresh=req.c, ab_step=req.ab, weight_L=0, weight_a=1,
+                             weight_b=1, weight_C=0, weight_h=0, random_seed=42).validate()
+    except ParamError as e:
+        raise AnnotatorError(str(e))
+    res = analyze_histogram(color_histogram(sess['raw_adj'].reshape(-1, 3), keep_inverse=False), params)
+    results = [{"label": c.label, "percent": c.percent, "hex": c.hex} for c in res.clusters]
+    sess['clusters'] = results
+    return {"clusters": results, "notes": res.warnings}
+
 
 @router.get("/report_data")
-async def report_data(sid: str):
-    sess = sessions.get(sid)
-    if not sess: return {"error": "Invalid session"}
-    to_b64 = lambda img: base64.b64encode(cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))[1]).decode()
+async def report_data(sid: str = ""):
+    sess = get_session(sid)
+    adj = sess['raw_adj']
     layers = []
     for name, data in sess['layers'].items():
-        comp = np.zeros(sess['raw_adj'].shape[:2], dtype=bool)
-        for s in data['subs']: 
-            if s.get('active', True): comp = np.logical_or(comp, s['mask'])
-        iso = np.full_like(sess['raw_adj'], 255); iso[comp] = sess['raw_adj'][comp]
-        
-        # Filter subs to only include serializable metadata
-        filtered_subs = [
-            {
-                "hex": s['hex'], 
-                "pct": s['pct'], 
-                "thr": s['thr'], 
-                "label": s['label'], 
-                "params": s['params']
-            } for s in data['subs'] if s['active']
-        ]
-        
-        layers.append({
-            "name": name, 
-            "total_pct": (np.sum(comp)/comp.size)*100, 
-            "image": to_b64(iso), 
-            "subs": filtered_subs
-        })
-    return {"original": to_b64(sess['raw_orig']), "adjusted": to_b64(sess['raw_adj']), "adjs": sess['adjs'], "layers": layers}
+        comp = composite(data)
+        iso = np.full_like(adj, 255)
+        if comp is not None:
+            iso[comp] = adj[comp]
+        layers.append({"name": name, "total_pct": float(comp.mean() * 100) if comp is not None else 0.0,
+                       "image": to_b64_jpg(iso),
+                       "subs": [{k: v for k, v in sub_meta(s).items() if k != "active"}
+                                for s in data['subs'] if s['active']]})
+    return {"original": to_b64_jpg(sess['raw_orig']), "adjusted": to_b64_jpg(adj), "adjs": sess['adjs'],
+            "layers": layers}
+
 
 @router.get("/report")
-async def report(sid: str):
-    sess = sessions.get(sid); pdf = FPDF(); pdf.add_page(); pdf.set_font("helvetica", "B", 20); pdf.set_text_color(52, 152, 219); pdf.cell(0, 15, "FLACA Absolute Reproductivity Report", ln=1, align="C"); pdf.ln(10)
-    for name, data in sess['layers'].items():
-        pdf.add_page(); pdf.set_font("helvetica", "B", 16); pdf.set_text_color(0); pdf.cell(0, 12, f"Category: {name}", ln=1)
-        comp = np.zeros(sess['raw_adj'].shape[:2], dtype=bool)
-        for s in data['subs']: 
-            if s.get('active', True): comp = np.logical_or(comp, s['mask'])
-        iso = np.full_like(sess['raw_adj'], 255); iso[comp] = sess['raw_adj'][comp]
-        p = f"temp_{uuid.uuid4()}.jpg"; Image.fromarray(iso).save(p); pdf.image(p, x=10, w=140); os.remove(p)
-        for s in data['subs']:
-            if not s['active']: continue
-            pdf.set_font("helvetica", "B", 10); pdf.cell(0, 6, f"- {s['label'] or s['hex']}: {s['pct']:.2f}% Area", ln=1)
-            pdf.set_font("helvetica", "", 8); pdf.set_text_color(120); pdf.cell(0, 5, f"  Weights(L:{s['params']['weights'][0]}, a:{s['params']['weights'][1]}, b:{s['params']['weights'][2]}) | Thr: {s['thr']}", ln=1); pdf.set_text_color(0)
-    pdf.add_page(); pdf.set_font("helvetica", "B", 14); pdf.cell(0, 10, "Data Audit Trail", ln=1); pdf.ln(5)
-    p1 = f"t1_{sid}.jpg"; Image.fromarray(sess['raw_orig']).save(p1); pdf.image(p1, x=10, w=180); os.remove(p1); pdf.ln(5)
-    p2 = f"t2_{sid}.jpg"; Image.fromarray(sess['raw_adj']).save(p2); pdf.image(p2, x=10, w=180); os.remove(p2)
-    pdf.set_font("helvetica", "", 9); [pdf.cell(0, 6, f"  {k}: {v}", ln=1) for k, v in sess['adjs'].items()]
-    buf = io.BytesIO(); pdf.output(buf); buf.seek(0); return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment;filename=report.pdf"})
+async def report(sid: str = ""):
+    sess = get_session(sid)
+    pdf = annotator_pdf(sess, composite)
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": "attachment;filename=report.pdf"})
+
 
 @router.get("/export_project")
-async def export_project(sid: str):
-    sess = sessions.get(sid); layers_export = {}
+async def export_project(sid: str = ""):
+    sess = get_session(sid)
+    layers_export = {}
     for name, data in sess['layers'].items():
-        subs_export = []
-        for s in data['subs']:
-            _, b = cv2.imencode(".png", (s['mask']*255).astype(np.uint8))
-            subs_export.append({"mask_png": base64.b64encode(b).decode(), "hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'], "params": s['params']})
-        layers_export[name] = {"subs": subs_export}
-    _, img_b = cv2.imencode(".jpg", cv2.cvtColor(sess['raw_orig'], cv2.COLOR_RGB2BGR))
-    return {"version": 3.0, "image_jpg": base64.b64encode(img_b).decode(), "layers": layers_export, "adjs": sess['adjs'], "clusters": sess['clusters']}
+        layers_export[name] = {"subs": [dict(sub_meta(s), mask_png=to_b64_png((s['mask'] * 255).astype(np.uint8)))
+                                        for s in data['subs']]}
+    return {"version": 3.0, "image_jpg": to_b64_jpg(sess['raw_orig']), "layers": layers_export,
+            "adjs": sess['adjs'], "clusters": sess['clusters']}
+
 
 @router.post("/import_project")
 async def import_project(data: dict):
-    session_id = str(uuid.uuid4()); arr = np.array(Image.open(io.BytesIO(base64.b64decode(data['image_jpg']))).convert('RGB')); lab = rgb2lab(arr/255.0); layers = {}
-    for name, l_data in data['layers'].items():
-        subs = []
-        for s in l_data['subs']:
-            mask_arr = cv2.imdecode(np.frombuffer(base64.b64decode(s['mask_png']), np.uint8), cv2.IMREAD_GRAYSCALE)
-            subs.append({"mask": (mask_arr > 127), "hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s.get('active', True), "label": s.get('label', ''), "params": s['params']})
-        layers[name] = {"subs": subs}
-    sessions[session_id] = {"raw_orig": arr, "raw_adj": arr, "lab": rgb2lab(arr/255.0), "layers": layers, "adjs": data.get('adjs', {}), "clusters": data.get('clusters', []), "last_mask": None, "last_hex": "#3498db"}
-    ui_layers = {}
-    for n, d in layers.items():
-        comp = np.zeros(arr.shape[:2], dtype=bool)
-        for s in d['subs']: 
-            if s.get('active', True): comp = np.logical_or(comp, s['mask'])
-        ui_layers[n] = {"total_pct": (np.sum(comp)/comp.size)*100, "mask": base64.b64encode(cv2.imencode(".png", (comp*255).astype(np.uint8))[1]).decode(), "subs": [{"hex": s['hex'], "pct": s['pct'], "thr": s['thr'], "active": s['active'], "label": s['label'], "params": s['params']} for s in d['subs']]}
-    return {"sid": session_id, "image": base64.b64encode(cv2.imencode(".jpg", cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))[1]).decode(), "layers": ui_layers, "clusters": sessions[session_id]["clusters"], "adjs": data.get('adjs', {})}
-
+    try:
+        arr = np.asarray(open_image(base64.b64decode(data['image_jpg'])).convert('RGB')).copy()
+        layers = {}
+        for name, l_data in data.get('layers', {}).items():
+            subs = []
+            for s in l_data['subs']:
+                mask_arr = cv2.imdecode(np.frombuffer(base64.b64decode(s['mask_png']), np.uint8), cv2.IMREAD_GRAYSCALE)
+                if mask_arr is None or mask_arr.shape != arr.shape[:2]:
+                    raise ValueError("mask size")
+                subs.append({"mask": mask_arr > 127, "hex": s['hex'], "pct": s['pct'], "thr": s['thr'],
+                             "active": s.get('active', True), "label": s.get('label', ''), "params": s['params']})
+            layers[name] = {"subs": subs}
+    except (KeyError, TypeError, ValueError, ImageLoadError, binascii.Error):
+        raise AnnotatorError("This file is not a valid FLACA project.")
+    sess = new_session(arr, layers, data.get('adjs', {}), data.get('clusters', []))
+    return {"sid": sess.id, "image": to_b64_jpg(arr), "layers": ui_layers(sess), "clusters": sess["clusters"],
+            "adjs": sess['adjs']}
