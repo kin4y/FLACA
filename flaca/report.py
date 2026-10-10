@@ -161,13 +161,14 @@ def group_rows(groups, ppm=None):
             row["area_cm2"] = round(g["area_mm2"] / 100.0, 4)
         if "area_mesh" in g:
             row["area_model_units2"] = round(g["area_mesh"], 6)
+            row["percent_surface"] = round(g.get("percent_surface", 0.0), 4)
         rows.append(row)
     return rows
 
 
 GROUP_CSV_COLUMNS = ["cluster", "name", "munsell_approx", "percent", "percent_of_object", "pixels", "area_cm2",
-                     "area_model_units2", "hex", "R", "G", "B", "L*", "a*", "b*", "patches", "largest_patch_pct",
-                     "mean_patch_px", "spread", "pattern"]
+                     "area_model_units2", "percent_surface", "hex", "R", "G", "B", "L*", "a*", "b*", "patches",
+                     "largest_patch_pct", "mean_patch_px", "spread", "pattern"]
 
 
 def analysis_csv(data):
@@ -319,8 +320,9 @@ def analysis_pdf(an, data, upload_meta, figures):
     if has_area:
         cols.append(("cm²", 15))
     if has_mesh:
-        cols.append((f"{(data.get('mesh') or {}).get('unit', 'm')}²", 17))
-    cols.append(("Patches", 14))
+        cols.append((f"{(data.get('mesh') or {}).get('unit', 'm')}²", 15))
+        cols.append(("% surf.", 12))
+    cols.append(("Patches", 13))
     pdf.set_font("DejaVu", "B", 7)
     for name, w in cols:
         pdf.cell(w, 5, name, border="B")
@@ -337,6 +339,7 @@ def analysis_pdf(an, data, upload_meta, figures):
             vals.append(f"{r.get('area_cm2', 0):.2f}")
         if has_mesh:
             vals.append(f"{r.get('area_model_units2', 0):.4g}")
+            vals.append(f"{r.get('percent_surface', 0):.1f}")
         vals.append(f"{r['patches']}")
         for (name, w), v in zip(cols[1:], vals):
             pdf.cell(w, 5.5, str(v)[:28])

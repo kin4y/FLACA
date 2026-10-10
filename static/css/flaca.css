@@ -119,6 +119,7 @@ a { color: var(--primary); }
 a:hover { color: var(--primary-hover); }
 img, canvas, svg { max-width: 100%; }
 code, .mono { font-family: var(--mono); font-size: 0.9em; }
+kbd { font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 4px; padding: 0 0.3rem; background: var(--surface-2); color: var(--text); white-space: nowrap; }
 hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
 .muted { color: var(--text-sub); }
 .small { font-size: 0.85rem; }
@@ -152,7 +153,7 @@ html:not(.advanced) .tech { display: none; }
   gap: 1.25rem;
 }
 .brand { display: flex; align-items: center; gap: 0.55rem; text-decoration: none; color: var(--text); font-weight: 750; letter-spacing: 0.02em; }
-.brand svg { width: 28px; height: 28px; }
+.brand svg { width: 28px; height: 28px; flex-shrink: 0; }
 .brand:hover { color: var(--text); }
 .nav { display: flex; gap: 0.25rem; flex-wrap: wrap; }
 .nav a {
@@ -166,6 +167,10 @@ html:not(.advanced) .tech { display: none; }
 .nav a:hover { background: var(--surface-2); color: var(--text); }
 .nav a[aria-current="page"] { background: var(--primary-soft); color: var(--text); }
 .header-tools { margin-left: auto; display: flex; align-items: center; gap: 0.75rem; }
+.header-tools .btn { white-space: nowrap; }
+.skip-link { position: absolute; left: 0.75rem; top: -3rem; z-index: 50; background: var(--surface); color: var(--text);
+  border: 2px solid var(--focus); border-radius: var(--radius-sm); padding: 0.4rem 0.8rem; font-weight: 650; text-decoration: none; }
+.skip-link:focus { top: 0.5rem; }
 
 /* ------------------------------------------------------------------ layout */
 
@@ -321,6 +326,9 @@ legend { font-weight: 650; font-size: 0.85rem; padding: 0 0.3rem; color: var(--t
 .dropzone .big { font-size: 1.1rem; font-weight: 650; margin-bottom: 0.3rem; }
 .dropzone input[type="file"] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
 .dropzone .preview { max-height: 360px; border-radius: var(--radius-sm); margin: 0 auto 0.75rem; display: block; }
+.dropzone.compact { padding: 1.2rem 1rem; }
+.dropzone.compact .big { font-size: 1rem; }
+.dropzone.compact .preview { max-height: 160px; }
 
 /* ------------------------------------------------------------------ image stage (canvas views) */
 

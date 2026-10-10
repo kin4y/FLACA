@@ -288,6 +288,14 @@ export class PolygonEditor {
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); this.redo(); return; }
     if (mod) return;
+    if (e.key.startsWith('Arrow') && t === this.canvas) {
+      const step = 60 * this.dpr;
+      this.ox += e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
+      this.oy += e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
+      e.preventDefault();
+      this.draw();
+      return;
+    }
     const k = e.key.toLowerCase();
     if (k === 'c' || e.key === 'Enter') this.closeCurrent();
     else if (k === 'n') this.newOutline();

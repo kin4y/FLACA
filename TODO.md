@@ -1,28 +1,25 @@
-# TODO (v2 redesign, after the Phase 4 WIP commit)
+# TODO (v2 redesign)
 
-Phases 0–3 are done and committed. Phase 4 is partly done. What is left:
+Phases 0–4 are done and committed. What is left:
 
-## Phase 4: UI redesign (in progress)
-- [ ] `tests/test_routes.py::test_home` still expects the old home links. Update it to
-      `/color`, `/annotate`, `/cut` and `/mesh`, and check that the old URLs redirect.
-- [ ] Re-run the browser tests (`tests/test_browser.py`) after the rewrite of the results
-      page (rename, hide, merge, export bar). Add browser tests for merge and rename.
-- [ ] Annotator: Jinja2 template on the shared CSS (no Bootstrap), collapsible adjustments
-      with a reset per slider, a clean layer list, eyedropper, brush-size preview, live
-      tolerance preview, undo/redo for layer operations. `/api/v1/annotator/*` routes, with
-      `/annotator/*` kept as aliases. `/annotate` currently redirects to `/annotator`.
-- [ ] 3D model (fix #9):
-  - per-texel area weights (3D face area ÷ UV pixel area, rasterized). `routers/color.py`
-    already reads `texel_weights` from the upload session, but nothing sets it yet.
-  - a unit selector (m / cm / mm).
-  - `process_mesh` should create the upload session directly.
-  - the viewer as a template, with three.js 0.126.0 vendored into `static/vendor/` and
-    per-cluster areas in the legend.
-  - `/mesh` currently redirects to `/mesh_upload`.
-- [ ] A friendly global handler for unexpected errors (500) and a 404 page.
-- [ ] Remove `ui_templates.py` once the mesh pages are ported.
-- [ ] Accessibility and layout pass: contrast, keyboard use, no horizontal scrolling at
-      1280 px, narrow windows.
+## Phase 4: UI redesign (done)
+- [x] Home links and old URLs: `/annotator`, `/mesh_upload` and `/view_mesh/...` redirect to the new pages
+      (tests in `tests/test_routes.py`).
+- [x] Browser tests re-run after the results-page rewrite; new ones for rename, merge (drag and keyboard),
+      hide, the annotator, the 3D viewer, and layout/contrast. They found that renaming by double-click never
+      worked (the list was rebuilt between the two clicks); fixed.
+- [x] Annotator on the shared design (Jinja2, no Bootstrap) at `/annotate`, API at `/api/v1/annotator/*`
+      with `/annotator/*` as aliases; collapsible adjustments with a reset per slider, category list with
+      rename/delete/toggle, undo/redo, eyedropper with live preview, brush-size preview, live tolerance
+      preview (thresholded in the browser, exactly the pixels the server saves), a "Categories" view.
+- [x] 3D model (fix #9): per-texel surface weights, unit selector (m / cm / mm, changeable later),
+      `/api/v1/meshes` creates the upload session directly, viewer as a template with three.js 0.126.0
+      vendored in `static/vendor/`, per-cluster areas and surface shares in the legend.
+- [x] Friendly 500 handler and 404/405 pages (JSON for API callers, details only in the server log).
+- [x] `ui_templates.py` removed.
+- [x] Accessibility and layout: WCAG AA text contrast and no sideways scrolling on every page in both themes
+      and modes at 1280 and 768 px (`tests/test_browser.py::test_layout_and_contrast`), visible skip link,
+      keyboard merge (M, then Enter), focus kept on re-render, arrow-key panning in the canvas tools.
 
 ## Phase 5: reports and reproducibility
 - [ ] Rebuild the annotator PDF in the shared report style.

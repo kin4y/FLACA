@@ -165,5 +165,14 @@ export function el(tag, attrs = {}, ...children) {
 export const fmtPct = v => `${v.toFixed(v >= 10 ? 1 : 2)} %`;
 export const fmtInt = v => Math.round(v).toLocaleString();
 
+/** An area given in mm², in the unit that reads best (mm², cm² or m²). */
+export function fmtArea(mm2) {
+  if (mm2 >= 1e6) return `${(mm2 / 1e6).toFixed(mm2 >= 1e7 ? 2 : 3)} m²`;
+  if (mm2 >= 100) return `${(mm2 / 100).toFixed(mm2 >= 1e4 ? 1 : 2)} cm²`;
+  return `${mm2.toFixed(mm2 >= 10 ? 1 : 2)} mm²`;
+}
+
+export const capitalize = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
 initTheme();
 initAdvanced();

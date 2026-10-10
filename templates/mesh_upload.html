@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block title %}3D model{% endblock %}
+{% block main %}
+<ol class="steps" aria-label="Steps">
+  <li class="current"><span class="num">1</span> Upload the model</li>
+  <li><span class="num">2</span> Check the settings</li>
+  <li><span class="num">3</span> Results on the model</li>
+</ol>
+<div class="page-head">
+  <div>
+    <h1>Measure the colors of a 3D model</h1>
+    <p>Upload a textured model. FLACA measures the colors of its texture and reports how much of the real surface each color covers.</p>
+  </div>
+</div>
+<div class="grid-2">
+  <section class="card" aria-labelledby="mesh-up-h">
+    <h2 id="mesh-up-h" class="sr-only">Upload a model</h2>
+    <form id="mesh-form" novalidate>
+      <div class="field">
+        <div class="label"><span id="obj-label">1. The model (.obj)</span></div>
+        <div class="dropzone compact" id="drop-obj">
+          <input type="file" id="obj" accept=".obj" aria-labelledby="obj-label">
+          <div class="big" id="obj-name">Drop the .obj file here, or click to choose it</div>
+          <div class="muted small">Wavefront OBJ with texture coordinates</div>
+        </div>
+      </div>
+      <div class="field">
+        <div class="label"><span id="tex-label">2. Its texture image</span></div>
+        <div class="dropzone compact" id="drop-tex">
+          <input type="file" id="tex" accept="image/*,.tif,.tiff" aria-labelledby="tex-label">
+          <img class="preview" id="tex-preview" alt="" hidden>
+          <div class="big" id="tex-name">Drop the texture here, or click to choose it</div>
+          <div class="muted small">JPG, PNG or TIFF{% if max_upload_mb %} · both files together up to {{ max_upload_mb }} MB{% endif %}</div>
+        </div>
+      </div>
+      <fieldset>
+        <legend>3. One unit of the model is</legend>
+        <div class="row" role="radiogroup" aria-label="Model unit">
+          {% for code, name in units.items() %}
+          <label class="check" style="margin: 0 1rem 0.5rem 0"><input type="radio" name="unit" value="{{ code }}" {% if code == 'm' %}checked{% endif %}> <span>1 {{ name }} ({{ code }})</span></label>
+          {% endfor %}
+        </div>
+        <span class="help small muted" style="display: block; margin-bottom: 0.6rem">Photogrammetry programs (Metashape, RealityCapture, Meshroom) export meters when the model was scaled with markers or a scale bar. Not sure? Compare the model's size in your 3D program with the real object. You can change this later.</span>
+      </fieldset>
+      <div class="row">
+        <button class="btn primary large" type="submit" id="btn-upload">Upload and continue</button>
+        <span class="row small" id="progress" hidden><span class="spinner" aria-hidden="true"></span><span id="progress-text" role="status">Uploading…</span></span>
+      </div>
+      <div class="notice error" id="upload-error" hidden style="margin-top: 0.9rem"></div>
+    </form>
+  </section>
+  <aside class="card">
+    <h2>What you need</h2>
+    <ul class="small muted" style="padding-left: 1.1rem; margin: 0">
+      <li>The model as a Wavefront <strong>.obj</strong> file with texture coordinates (UVs).</li>
+      <li>The model's <strong>texture image</strong>. Models with several textures: bake them into one first.</li>
+      <li>The .mtl file is not needed.</li>
+    </ul>
+    <h3 style="margin-top: 1rem">How the areas are measured</h3>
+    <p class="small muted">Only the parts of the texture the model uses are measured. Each texture pixel counts with the real surface it covers on the model, so parts of the texture that are stretched or squeezed do not distort the areas.</p>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script type="module">
+  import { dropzone, upload } from '/static/js/app.js?v={{ asset_version }}';
+  const $ = id => document.getElementById(id);
+  const files = { obj: null, tex: null };
+  const maxBytes = {{ (max_upload_mb or 0) * 1024 * 1024 }};
+  dropzone($('drop-obj'), f => { files.obj = f; $('obj-name').textContent = f.name; });
+  dropzone($('drop-tex'), f => {
+    files.tex = f;
+    $('tex-name').textContent = f.name;
+    const img = $('tex-preview');
+    img.onload = () => { img.hidden = false; };
+    img.onerror = () => { img.hidden = true; };
+    img.src = URL.createObjectURL(f);
+  });
+  const fail = msg => { $('upload-error').textContent = msg; $('upload-error').hidden = false; };
+  $('mesh-form').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    $('upload-error').hidden = true;
+    if (!files.obj || !files.tex) { fail('Choose both the .obj file and its texture image.'); return; }
+    if (!files.obj.name.toLowerCase().endsWith('.obj')) { fail('The model must be a .obj file.'); return; }
+    const total = files.obj.size + files.tex.size;
+    if (maxBytes && total > maxBytes) { fail(`The two files are ${(total / 1048576).toFixed(0)} MB together; the limit is {{ max_upload_mb }} MB.`); return; }
+    const fd = new FormData();
+    fd.append('obj_file', files.obj);
+    fd.append('tex_file', files.tex);
+    fd.append('unit', document.querySelector('input[name=unit]:checked').value);
+    $('btn-upload').disabled = true;
+    $('progress').hidden = false;
+    try {
+      const r = await upload('/api/v1/meshes', fd, p => {
+        $('progress-text').textContent = p < 1 ? `Uploading… ${Math.round(p * 100)} %` : 'Reading the model and measuring its surface…';
+      });
+      location.href = r.url;
+    } catch (e) {
+      $('progress').hidden = true;
+      $('btn-upload').disabled = false;
+      fail(e.message);
+    }
+  });
+</script>
+{% endblock %}

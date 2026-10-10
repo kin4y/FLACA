@@ -5,5 +5,14 @@
   <h1>{{ title }}</h1>
   <p>{{ message }}</p>
   <p><a class="btn primary" href="{{ back_url }}">{{ back_label }}</a></p>
+  {% if show_tools %}
+  <p class="small muted" style="margin-top: 1.25rem">Or go straight to a tool:</p>
+  <ul class="small" style="margin: 0; padding-left: 1.1rem">
+    <li><a href="/color">Measure colors</a></li>
+    <li><a href="/annotate">Mark colors by hand</a></li>
+    <li><a href="/cut">Cut out an object</a></li>
+    {% if enable_mesh %}<li><a href="/mesh">3D model</a></li>{% endif %}
+  </ul>
+  {% endif %}
 </div>
 {% endblock %}

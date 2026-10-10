@@ -68,6 +68,13 @@ function showOutline() {
   const msg = $('outline-msg'), badge = $('confidence');
   msg.className = 'notice';
   badge.hidden = true;
+  if (upload.mesh) {
+    // The texture of a 3D model: the model decides which texels are measured
+    $('outline-h').textContent = 'Check the settings';
+    msg.textContent = 'The texture of your 3D model: only the texture pixels the model uses are measured (shown bright), each with the surface it covers on the model.';
+    ['btn-detect', 'btn-whole', 'btn-adjust', 'multi-label', 'tool-row'].forEach(id => { $(id).hidden = true; });
+    return;
+  }
   $('btn-detect').hidden = !(o.mode === 'none' && !upload.has_alpha);
   $('btn-whole').hidden = o.mode === 'none' || o.mode === 'alpha';
   $('btn-adjust').textContent = o.mode === 'none' ? 'Draw an outline' : 'Adjust outline';
@@ -330,7 +337,7 @@ form.addEventListener('submit', async ev => {
     showScale();
     b.done();
     const o = upload.outline || {};
-    if (o.mode === 'none' && !upload.has_alpha && params.get('detect') !== '0' && !o.detection) await detect(false);
+    if (!upload.mesh && o.mode === 'none' && !upload.has_alpha && params.get('detect') !== '0' && !o.detection) await detect(false);
     else { showOutline(); await refreshMask(); suggestK(); }
   } catch (e) {
     b.done();

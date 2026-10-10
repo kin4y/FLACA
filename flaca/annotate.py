@@ -15,6 +15,27 @@ MAX_SIDE = 1000  # the annotator works on a copy whose longer side is at most th
 ADJ_DEFAULTS = {"bri": 1.0, "con": 1.0, "sat": 1.0, "hue": 0.0, "gam": 1.0, "sha": 1.0,
                 "blu": 0.0, "tem": 0.0, "tin": 0.0, "den": 0.0}
 
+# The adjustment sliders of the page (one place for labels, ranges and defaults)
+ADJ_SPECS = [
+    {"key": "bri", "label": "Brightness", "min": 0, "max": 3, "step": 0.1},
+    {"key": "con", "label": "Contrast", "min": 0, "max": 3, "step": 0.1},
+    {"key": "sat", "label": "Saturation", "min": 0, "max": 3, "step": 0.1},
+    {"key": "hue", "label": "Hue shift", "min": -180, "max": 180, "step": 1},
+    {"key": "gam", "label": "Gamma", "min": 0.1, "max": 3, "step": 0.1},
+    {"key": "sha", "label": "Sharpness", "min": 0, "max": 5, "step": 0.1},
+    {"key": "blu", "label": "Blur", "min": 0, "max": 10, "step": 1},
+    {"key": "tem", "label": "Temperature", "min": -100, "max": 100, "step": 1},
+    {"key": "tin", "label": "Tint (green–magenta)", "min": -100, "max": 100, "step": 1},
+    {"key": "den", "label": "Denoise (slow)", "min": 0, "max": 20, "step": 1},
+]
+for _s in ADJ_SPECS:
+    _s["default"] = ADJ_DEFAULTS[_s["key"]]
+
+# Tolerances are used in steps of 0.1 ΔE, so the selection the browser previews from the
+# distance map (distance_png) and the selection the server saves are exactly the same pixels.
+TOL_SCALE = 10.0
+MAX_PREVIEW_TOL = 25.4   # the preview channel of distance_png holds distances up to here
+
 
 def clean_adjustments(adjs):
     """Known adjustment keys as floats, defaults for missing or invalid values."""
@@ -128,6 +149,54 @@ def distance_map(lab, target_rgb, wl=1.0, wa=1.0, wb=1.0):
     t = srgb_to_lab(np.asarray(target_rgb, np.uint8).reshape(1, 3))[0].astype(np.float32)
     d = lab - t
     return np.sqrt(wl * d[..., 0] ** 2 + wa * d[..., 1] ** 2 + wb * d[..., 2] ** 2)
+
+
+def tolerance_steps(tol):
+    return int(round(float(tol) * TOL_SCALE))
+
+
+def select(dist, tol):
+    """Pixels within the tolerance (distance <= tol, with the tolerance in steps of 0.1)."""
+    return np.ceil(dist * TOL_SCALE) <= tolerance_steps(tol)
+
+
+def distance_png(dist):
+    """The distance map for the browser: an RGB PNG.
+
+    R = ceil(distance x 10), 255 = more than 25.4: the browser selects R <= tolerance x 10,
+        exactly like select();
+    G = distance 0..100 scaled to 0..255, for the heat map and the highlight's shading.
+    """
+    from .io import encode_png
+    fine = np.minimum(np.ceil(dist * TOL_SCALE), 255).astype(np.uint8)
+    coarse = np.rint(np.clip(dist, 0, 100) * 2.55).astype(np.uint8)
+    return encode_png(np.dstack([fine, coarse, np.zeros_like(fine)]))
+
+
+def layer_bits_png(masks):
+    """Up to 24 masks as one RGB PNG: bit i of (R | G << 8 | B << 16) = pixel is in mask i."""
+    from .io import encode_png
+    bits = None
+    for i, m in enumerate(masks[:24]):
+        if m is None:
+            continue
+        if bits is None:
+            bits = np.zeros(m.shape, np.uint32)
+        bits |= m.astype(np.uint32) << np.uint32(i)
+    if bits is None:
+        raise ValueError("no masks")
+    rgb = np.dstack([(bits >> s) & 0xFF for s in (0, 8, 16)]).astype(np.uint8)
+    return encode_png(rgb)
+
+
+def mask_thumbnail(mask, max_width=320):
+    """A small 0/255 PNG of a mask (for the category list)."""
+    from .io import encode_png
+    h, w = mask.shape
+    m = mask.astype(np.uint8) * 255
+    if w > max_width:
+        m = cv2.resize(m, (max_width, max(1, round(h * max_width / w))), interpolation=cv2.INTER_AREA)
+    return encode_png(m)
 
 
 def render_views(adj_rgb, dist, mask, target_rgb, light=False):

@@ -252,6 +252,8 @@ class ScaleReq(BaseModel):
 @router.put("/api/v1/uploads/{uid}/scale")
 def set_scale(uid: str, req: ScaleReq):
     sess = get_upload(uid)
+    if sess.get("mesh"):
+        raise UploadProblem("This is the texture of a 3D model: its areas come from the model, not from a scale.")
     px = math.hypot(req.x2 - req.x1, req.y2 - req.y1)
     mm = req.length * {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4}.get(req.unit, 0)
     if px < 5 or mm <= 0:

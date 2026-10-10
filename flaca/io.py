@@ -41,8 +41,11 @@ def register_heif():
     return _heif_registered
 
 
-def open_image(src):
-    """Opens a path, bytes or file object as a fully loaded, upright PIL image."""
+def open_image(src, exif_rotate=True):
+    """Opens a path, bytes or file object as a fully loaded, upright PIL image.
+
+    exif_rotate=False keeps the pixels as stored (3D textures: their UV mapping refers to the stored layout).
+    """
     register_heif()
     if isinstance(src, (bytes, bytearray, memoryview)):
         src = _io.BytesIO(src)
@@ -54,6 +57,8 @@ def open_image(src):
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         raise ImageLoadError("This file is not an image FLACA can read. "
                              "Please use JPG, PNG, TIFF, WebP or HEIC.")
+    if not exif_rotate:
+        return img
     try:
         img = ImageOps.exif_transpose(img)
     except Exception:  # broken EXIF data: keep the pixels as stored

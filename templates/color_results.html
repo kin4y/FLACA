@@ -93,9 +93,18 @@
 
     <section class="card" id="mesh-card" hidden aria-labelledby="mesh-h">
       <h2 id="mesh-h">3D model</h2>
-      <p class="small" id="mesh-text"></p>
-      <form action="/api/export_mesh_result" method="post"><input type="hidden" name="bundle_id" value="{{ aid }}">
-        <button class="btn primary block" type="submit">View the colors on the 3D model</button></form>
+      <dl class="kv" id="mesh-kv"></dl>
+      <div class="field" style="margin: 0.8rem 0 0.6rem">
+        <div class="label"><label for="mesh-unit">One unit of the model is</label></div>
+        <select id="mesh-unit">
+          <option value="m">1 meter (m)</option>
+          <option value="cm">1 centimeter (cm)</option>
+          <option value="mm">1 millimeter (mm)</option>
+        </select>
+        <span class="help">The areas follow this choice; nothing is measured again.</span>
+      </div>
+      <a class="btn primary block" id="mesh-view" href="/mesh/view/{{ aid }}">View the colors on the 3D model</a>
+      <p class="small muted" id="mesh-note" style="margin: 0.6rem 0 0"></p>
     </section>
 
     <section class="card" id="shape-card" hidden aria-labelledby="shape-h">

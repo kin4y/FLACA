@@ -1,0 +1,252 @@
+{% extends "base.html" %}
+{% block title %}Mark colors by hand{% endblock %}
+{% macro tech(name) %}<span class="tech">{{ name }}</span>{% endmacro %}
+{% block head %}
+<style>
+  .ann-layout { display: grid; grid-template-columns: minmax(0, 1fr) 370px; gap: 1.25rem; align-items: start; }
+  @media (max-width: 1100px) { .ann-layout { grid-template-columns: minmax(0, 1fr); } }
+  @media (min-width: 1101px) { .ann-work { position: sticky; top: 4.2rem; } }
+  .ann-stage { position: relative; height: max(380px, calc(100vh - 21rem)); border-radius: var(--radius); overflow: hidden;
+    border: 1px solid var(--border); touch-action: none;
+    background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 18px 18px; }
+  .ann-stage canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  .ann-stage.panning canvas { cursor: grabbing; }
+  .ann-stage.picking canvas { cursor: none; }
+  .ann-stage .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 1rem; }
+  .ann-stage .loupe { position: absolute; pointer-events: none; display: flex; gap: 0.4rem; align-items: center; z-index: 4;
+    background: rgba(10, 12, 16, 0.85); color: #fff; padding: 0.25rem 0.5rem 0.25rem 0.25rem; border-radius: 6px;
+    font: 600 0.8rem var(--mono); }
+  .ann-stage .loupe i { width: 1.4rem; height: 1.4rem; border-radius: 4px; border: 1px solid #fff; display: inline-block; }
+  .ann-previews { display: flex; gap: 0.6rem; margin-top: 0.6rem; }
+  .ann-preview { flex: 1; min-width: 0; padding: 0.3rem; border: 2px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--surface); color: var(--text); cursor: pointer; font: inherit; font-size: 0.8rem; font-weight: 600;
+    display: flex; gap: 0.5rem; align-items: center; }
+  .ann-preview:hover { border-color: var(--border-strong); }
+  .ann-preview[aria-pressed="true"] { border-color: var(--primary); }
+  .ann-preview canvas { height: 56px; width: auto; max-width: 60%; border-radius: 4px; background: var(--surface-2); }
+  .color-row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  .color-row input[type="color"] { width: 3rem; height: 2.3rem; padding: 0.15rem; border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); background: var(--surface); cursor: pointer; }
+  .color-row input[type="text"] { width: 6.5rem; font-family: var(--mono); }
+  .brush-preview { flex-shrink: 0; width: 2.4rem; height: 2.4rem; display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+  .brush-preview span { display: block; border: 2px solid var(--text); box-shadow: 0 0 0 1px var(--surface); }
+  .adj-row { display: grid; grid-template-columns: 8.2rem minmax(0, 1fr) 3rem 1.9rem; gap: 0.4rem; align-items: center; margin-bottom: 0.35rem; }
+  .adj-row label { font-size: 0.85rem; font-weight: 600; }
+  .adj-row output { font-size: 0.8rem; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-sub); }
+  .icon-btn { border: 1px solid transparent; background: transparent; color: var(--text-sub); border-radius: 5px; cursor: pointer;
+    width: 1.9rem; height: 1.9rem; display: inline-flex; align-items: center; justify-content: center; padding: 0; font: inherit; }
+  .icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+  .icon-btn:disabled { opacity: 0.35; cursor: default; }
+  .icon-btn.danger:hover:not(:disabled) { color: var(--danger); }
+  .icon-btn svg { width: 1rem; height: 1rem; }
+  details.card > summary { cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary h2 { margin: 0; }
+  details.card > summary::after { content: "▸"; color: var(--text-sub); transition: transform 0.15s; }
+  details.card[open] > summary::after { transform: rotate(90deg); }
+  details.card[open] > summary { margin-bottom: 0.8rem; }
+  .cats { list-style: none; margin: 0; padding: 0; }
+  .cat { border: 1px solid var(--border); border-left-width: 5px; border-radius: var(--radius-sm); margin-bottom: 0.5rem; background: var(--surface); }
+  .cat-head { display: grid; grid-template-columns: 1.9rem auto minmax(0, 1fr) auto 1.9rem 1.9rem; gap: 0.35rem; align-items: center; padding: 0.35rem 0.4rem; }
+  .cat-head .chip { width: 1.3rem; height: 1.3rem; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.25); }
+  .cat-head .name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cat-head .pct { text-align: right; font-weight: 700; font-size: 0.9rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cat-head .pct small { display: block; font-weight: 500; font-size: 0.72rem; color: var(--text-sub); }
+  .cat-head input.rename { padding: 0.15rem 0.3rem; font-weight: 650; }
+  .cat-body { border-top: 1px solid var(--border); padding: 0.45rem 0.5rem 0.55rem; background: var(--surface-2); border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+  .subs { list-style: none; margin: 0 0 0.4rem; padding: 0; }
+  .sub { display: grid; grid-template-columns: auto 0.9rem minmax(0, 1fr) auto 1.9rem; gap: 0.4rem; align-items: center; font-size: 0.82rem; padding: 0.15rem 0; }
+  .sub .chip { width: 0.9rem; height: 0.9rem; border-radius: 3px; border: 1px solid rgba(0, 0, 0, 0.25); }
+  .sub input[type="text"] { padding: 0.15rem 0.3rem; font-size: 0.82rem; }
+  .sub .pct { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text-sub); }
+  .sub.off .chip, .sub.off input[type="text"], .sub.off .pct { opacity: 0.5; }
+  .cat-mask { display: block; width: 100%; border-radius: 4px; border: 1px solid var(--border); background: #000; }
+  .suggest { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.6rem; }
+  .suggest button { display: flex; gap: 0.4rem; align-items: center; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    background: var(--surface); color: var(--text); padding: 0.25rem 0.5rem 0.25rem 0.3rem; cursor: pointer; font: inherit; font-size: 0.8rem; }
+  .suggest button:hover { border-color: var(--primary); }
+  .suggest button i { width: 1.2rem; height: 1.2rem; border-radius: 3px; border: 1px solid rgba(0, 0, 0, 0.25); }
+  .report-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.8rem; }
+  .report-images figure { margin: 0; }
+  .report-images img { width: 100%; border-radius: var(--radius-sm); border: 1px solid var(--border); }
+  #report-dialog { width: min(900px, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); }
+  #report-dialog .body { max-height: 65vh; overflow: auto; }
+  .keys { font-size: 0.8rem; color: var(--text-sub); margin: 0; padding-left: 1.1rem; }
+</style>
+{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div>
+    <h1>Mark colors by hand</h1>
+    <p>Pick a color, see every pixel like it, and save what you mark into named categories.</p>
+  </div>
+  <div class="row">
+    <input type="file" id="file-input" accept="image/*,.heic,.heif,.tif,.tiff" hidden>
+    <input type="file" id="project-input" accept=".json,application/json" hidden>
+    <button class="btn" type="button" id="btn-open">Open image</button>
+    <button class="btn" type="button" id="btn-open-project" title="Continue a project you saved before">Open project</button>
+    <button class="btn" type="button" id="btn-save-project" disabled title="Download everything as a .json file to continue later">Save project</button>
+    <button class="btn primary" type="button" id="btn-report" disabled>Report…</button>
+  </div>
+</div>
+
+<div class="ann-layout">
+  <section class="card ann-work" aria-label="Image">
+    <div class="stage-bar">
+      <div class="segmented" role="group" aria-label="View">
+        <button type="button" data-view="photo" title="The photo (with your adjustments) — key 1">Photo</button>
+        <button type="button" data-view="highlight" aria-pressed="true" title="Similar pixels bright, outlined in white — key 2">Highlight</button>
+        <button type="button" data-view="heat" title="How similar each pixel is — key 3">Heat map</button>
+        <button type="button" data-view="isolate" title="Only the selected pixels — key 4">Isolated</button>
+        <button type="button" data-view="categories" title="Your saved categories, each in the color of its edge in the list — key 5">Categories</button>
+      </div>
+      <div class="row">
+        <button class="btn small" type="button" id="btn-pick" aria-pressed="false" disabled title="Eyedropper (I): click the photo to take its color">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 22l1-4 10-10 3 3L6 21zM13 8l3-3a2.1 2.1 0 0 1 3 0 2.1 2.1 0 0 1 0 3l-3 3"/></svg>
+          Eyedropper</button>
+        <button class="btn small" type="button" id="btn-zoom-out" disabled title="Zoom out (−)" aria-label="Zoom out">−</button>
+        <button class="btn small" type="button" id="btn-fit" disabled title="Fit the image (F)">Fit</button>
+        <button class="btn small" type="button" id="btn-zoom-in" disabled title="Zoom in (+)" aria-label="Zoom in">+</button>
+      </div>
+    </div>
+    <div class="ann-stage" id="stage">
+      <canvas id="canvas" tabindex="0" aria-label="The photo. Drag to move, scroll to zoom; with the eyedropper, click to take a color"></canvas>
+      <div class="empty" id="empty">
+        <div class="dropzone" id="drop" style="max-width: 480px; width: 100%">
+          <input type="file" id="drop-input" accept="image/*,.heic,.heif,.tif,.tiff" aria-label="Choose a photo">
+          <div class="big">Drop a photo here, or click to choose one</div>
+          <div class="muted small">JPG, PNG, TIFF, WebP or HEIC{% if max_upload_mb %} · up to {{ max_upload_mb }} MB{% endif %}. Large photos are reduced to 1000 px for marking.</div>
+        </div>
+      </div>
+      <div class="loupe" id="loupe" hidden><i id="loupe-swatch"></i><span id="loupe-hex"></span></div>
+    </div>
+    <div class="row small" style="margin-top: 0.45rem; justify-content: space-between">
+      <span id="sel-stats" aria-live="polite">Open a photo to start.</span>
+      <span class="row" style="gap: 0.75rem">
+        <span id="busy" class="row" style="gap: 0.4rem" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text" role="status">Working…</span></span>
+        <span class="muted" id="zoom-label"></span>
+      </span>
+    </div>
+    <div class="ann-previews">
+      <button class="ann-preview" type="button" data-view="heat" aria-label="Show the heat map"><canvas id="mini-heat" width="1" height="1"></canvas><span>Heat map</span></button>
+      <button class="ann-preview" type="button" data-view="isolate" aria-label="Show the isolated pixels"><canvas id="mini-iso" width="1" height="1"></canvas><span>Isolated</span></button>
+    </div>
+  </section>
+
+  <aside class="stack">
+    <section class="card" aria-labelledby="color-h">
+      <h2 id="color-h">1 · Color to find</h2>
+      <div class="color-row">
+        <input type="color" id="color" value="#3498db" aria-label="Color to find">
+        <input type="text" id="hex" value="#3498db" maxlength="7" spellcheck="false" aria-label="Color as hex code">
+        <button class="btn" type="button" id="btn-pick-2" disabled title="Take the color from the photo (I)">Pick from photo</button>
+      </div>
+      <div class="field" style="margin: 0.8rem 0 0">
+        <div class="label"><label for="brush">Eyedropper size{{ tech("brush") }}</label><output id="brush-out" for="brush">15 px</output></div>
+        <div class="range-row">
+          <input type="range" id="brush" min="1" max="100" value="15">
+          <span class="brush-preview" aria-hidden="true"><span id="brush-preview"></span></span>
+        </div>
+        <span class="help">The eyedropper takes the average color of a square this size. Keys <kbd>[</kbd> and <kbd>]</kbd> change it.</span>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="sim-h">
+      <h2 id="sim-h">2 · How similar?</h2>
+      <div class="field">
+        <div class="label"><label for="tol">Tolerance{{ tech("thr, ΔE") }}</label><output id="tol-out" for="tol">10</output></div>
+        <input type="range" id="tol" min="0" max="{{ defaults.max_tol }}" step="0.5" value="10">
+        <span class="help">Higher includes more pixels. The highlight follows the slider as you drag.</span>
+      </div>
+      <fieldset class="adv" style="margin-bottom: 0">
+        <legend>Weights of the color difference</legend>
+        {% for key, label in [("wl", "Lightness (L*)"), ("wa", "Red–green (a*)"), ("wb", "Blue–yellow (b*)")] %}
+        <div class="adj-row">
+          <label for="{{ key }}">{{ label }}</label>
+          <input type="range" id="{{ key }}" min="0" max="5" step="0.1" value="1">
+          <output for="{{ key }}" id="{{ key }}-out">1.0</output>
+          <span></span>
+        </div>
+        {% endfor %}
+        <span class="help small muted">0 ignores a channel; 2 counts its differences twice as much.</span>
+      </fieldset>
+    </section>
+
+    <section class="card" aria-labelledby="save-h">
+      <h2 id="save-h">3 · Save the selection</h2>
+      <form class="row" id="save-form" style="flex-wrap: nowrap">
+        <input type="text" id="cat-name" list="cat-names" maxlength="60" placeholder="Category, e.g. Moss" aria-label="Category name" required>
+        <datalist id="cat-names"></datalist>
+        <button class="btn primary" type="submit" id="btn-save" disabled>Save</button>
+      </form>
+      <span class="help small muted" style="display: block; margin-top: 0.35rem">Saving into an existing category adds the pixels to it.</span>
+    </section>
+
+    <section class="card" aria-labelledby="cats-h">
+      <div class="card-title">
+        <h2 id="cats-h">Categories</h2>
+        <div class="row" style="gap: 0.3rem">
+          <button class="btn small" type="button" id="btn-undo" disabled title="Undo the last change to the categories (Ctrl+Z)">Undo</button>
+          <button class="btn small" type="button" id="btn-redo" disabled title="Redo (Ctrl+Shift+Z)">Redo</button>
+        </div>
+      </div>
+      <ul class="cats" id="cats"></ul>
+      <p class="small muted" id="cats-empty" style="margin: 0">Nothing saved yet. Percentages are shares of the object when FLACA finds one, and of the whole image.</p>
+    </section>
+
+    <details class="card" id="adj-card">
+      <summary><h2>Image adjustments</h2></summary>
+      <p class="small muted" style="margin-top: 0">They help to see colors, and they change which pixels match. They are recorded in the report.</p>
+      {% for a in adjustments %}
+      <div class="adj-row">
+        <label for="adj-{{ a.key }}">{{ a.label }}</label>
+        <input type="range" class="adj" id="adj-{{ a.key }}" data-key="{{ a.key }}" min="{{ a.min }}" max="{{ a.max }}" step="{{ a.step }}" value="{{ a.default }}" data-default="{{ a.default }}">
+        <output id="adj-{{ a.key }}-out" for="adj-{{ a.key }}">{{ a.default }}</output>
+        <button class="icon-btn" type="button" data-reset="{{ a.key }}" disabled title="Reset {{ a.label | lower }}" aria-label="Reset {{ a.label | lower }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/></svg></button>
+      </div>
+      {% endfor %}
+      <button class="btn small" type="button" id="btn-reset-all" style="margin-top: 0.4rem" disabled>Reset all</button>
+    </details>
+
+    <section class="card" aria-labelledby="suggest-h">
+      <h2 id="suggest-h">Suggest colors</h2>
+      <p class="small muted" style="margin-top: 0">FLACA groups the photo's colors; click one to use it.</p>
+      <form id="suggest-form">
+        <div class="grid-fields">
+          <label class="field"><span class="label">How many colors?{{ tech("k") }}</span><input type="number" id="k" min="2" max="20" value="{{ defaults.k }}"></label>
+          <label class="field adv"><span class="label">Dark limit (L*){{ tech("L_thresh") }}</span><input type="number" id="l-thresh" min="0" max="50" step="0.5" value="{{ defaults.L_thresh }}"></label>
+          <label class="field adv"><span class="label">Grey limit (chroma){{ tech("C_thresh") }}</span><input type="number" id="c-thresh" min="0" max="25" step="0.5" value="{{ defaults.C_thresh }}"></label>
+          <label class="field adv"><span class="label">Detail level{{ tech("ab_step") }}</span><input type="number" id="ab-step" min="0.1" max="10" step="0.1" value="{{ defaults.ab_step }}"></label>
+        </div>
+        <button class="btn" type="submit" id="btn-suggest" disabled>Find the main colors</button>
+      </form>
+      <div class="suggest" id="suggestions"></div>
+    </section>
+
+    <section class="card" aria-labelledby="keys-h">
+      <h2 id="keys-h">Keys</h2>
+      <ul class="keys">
+        <li><kbd>I</kbd> eyedropper · <kbd>Esc</kbd> stop it · <kbd>[</kbd> <kbd>]</kbd> its size</li>
+        <li><kbd>,</kbd> <kbd>.</kbd> tolerance down / up</li>
+        <li><kbd>1</kbd>–<kbd>5</kbd> views · <kbd>F</kbd> fit · <kbd>+</kbd> <kbd>−</kbd> zoom</li>
+        <li>Drag or arrow keys to move the photo (with the eyedropper: <kbd>Space</kbd> + drag)</li>
+        <li><kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redo (categories)</li>
+      </ul>
+    </section>
+  </aside>
+</div>
+
+<dialog id="report-dialog" aria-labelledby="report-h">
+  <div class="card-title"><h2 id="report-h">Report preview</h2><button class="btn small ghost" type="button" id="report-close">Close</button></div>
+  <div class="body" id="report-body"></div>
+  <div class="row end" style="margin-top: 1rem">
+    <button class="btn" type="button" id="report-cancel">Close</button>
+    <a class="btn primary" id="report-pdf" href="#" download>Download PDF</a>
+  </div>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script type="module" src="/static/js/annotate.js?v={{ asset_version }}"></script>
+{% endblock %}

@@ -18,6 +18,7 @@ from flaca import render, smart
 from flaca.cache import file_digest
 from flaca.edits import EditError, apply_edits, clean_edits, remap_labels
 from flaca.io import ImageLoadError
+from flaca.mesh import UNITS_MM, resample_weights
 from flaca.params import DEFAULTS, ColorParams, ParamError
 from flaca.pipeline import cached_analysis
 from flaca.regions import EXCLUSION_NAMES, region_stats
@@ -76,9 +77,13 @@ def start_analysis(up, params):
         pic = get_picture(up)
         mask = object_mask(up)
         an, cached = cached_analysis(up["path"], params, object_mask=mask, digest=up["digest"], picture=pic)
-    return SESSIONS.new("color", analysis=an, params=params.to_dict(), upload_id=up.id, source_path=up["path"],
+    sess = SESSIONS.new("color", analysis=an, params=params.to_dict(), upload_id=up.id, source_path=up["path"],
                         outline=outline_json(up), scale=up.get("scale"), mesh=up.get("mesh"), cached=cached,
+                        texel_weights=up.get("texel_weights"), obj_path=up.get("obj_path"),
                         upload_meta={"filename": up["filename"], "digest": up["digest"]})
+    if up.get("obj_path"):
+        sess.add_file(up["obj_path"])  # shared with the upload: deleted when neither needs it any more
+    return sess
 
 
 @router.post("/api/v1/analyses")
@@ -108,19 +113,42 @@ def _px_per_mm(sess, an):
 
 
 def mesh_areas(sess, an, remap):
-    """Model-unit areas per (merged) cluster: texel weights where the 3D workflow has them."""
+    """Surface area (model units²) per (merged) cluster from the texel weights, or None without weights."""
+    weights = sess.get("texel_weights")
+    if weights is None:
+        return None
+    if weights.shape != an.labels.shape:  # analyzed at a lower resolution (shrink_img < 1)
+        cached = sess.get("_weights_resampled")
+        if cached is None or cached.shape != an.labels.shape:
+            cached = sess["_weights_resampled"] = resample_weights(weights, (an.labels.shape[1], an.labels.shape[0]))
+        weights = cached
+    lab = remap_labels(an.labels, remap)
+    ok = lab < 250
+    sums = np.bincount(lab[ok], weights=weights[ok], minlength=an.result.k)
+    return {int(i): float(v) for i, v in enumerate(sums)}
+
+
+def mesh_json(aid, sess, an, groups, remap):
+    """The 3D card's numbers; adds area_mesh (model units²), area_mesh_mm2 and percent_surface to the groups."""
     mesh = sess.get("mesh")
     if not mesh or not mesh.get("area"):
         return None
-    up = SESSIONS.get(sess.get("upload_id"), "upload")
-    weights = up.get("texel_weights") if up else None
-    if weights is not None and weights.shape == an.labels.shape:
-        lab = remap_labels(an.labels, remap)
-        ok = lab < 250
-        sums = np.bincount(lab[ok], weights=weights[ok], minlength=an.result.k)
-        return {int(i): float(v) for i, v in enumerate(sums)}, True
-    # no weights (pre-v2 sidecar): share of texels times the total area
-    return None, False
+    unit = mesh.get("unit", "m")
+    mm = UNITS_MM.get(unit, 1000.0)
+    sums = mesh_areas(sess, an, remap)
+    for g in groups:
+        # without texel weights (a pre-v2 sidecar): the share of texels times the total area
+        g["area_mesh"] = sums[g["index"]] if sums is not None else mesh["area"] * g["percent"] / 100.0
+        g["area_mesh_mm2"] = g["area_mesh"] * mm * mm
+    measured = sum(g["area_mesh"] for g in groups)
+    for g in groups:
+        g["percent_surface"] = 100.0 * g["area_mesh"] / measured if measured else 0.0
+    has_model = bool(sess.get("obj_path")) and os.path.isfile(sess["obj_path"])
+    return {"area": mesh["area"], "unit": unit, "unit_mm": mm, "area_mm2": mesh["area"] * mm * mm,
+            "measured_area": measured, "measured_area_mm2": measured * mm * mm, "weighted": sums is not None,
+            "faces": mesh.get("faces"), "texture": mesh.get("texture"), "model_name": mesh.get("model_name"),
+            "viewer_url": f"/mesh/view/{aid}" if has_model else None,
+            "model_url": f"/api/v1/analyses/{aid}/model.obj" if has_model else None}
 
 
 def analysis_json(aid, sess):
@@ -143,16 +171,12 @@ def analysis_json(aid, sess):
                 if an.has_outline else None
     base = f"/api/v1/analyses/{aid}"
     ppm = _px_per_mm(sess, an)
-    mesh = sess.get("mesh")
-    areas = mesh_areas(sess, an, remap) if mesh else None
     for g in groups:
         g["stats"] = cache["stats"].get(g["index"])
         g["percent_of_object"] = 100.0 * g["count"] / an.region_pixels if an.region_pixels else g["percent"]
         if ppm:
             g["area_mm2"] = g["count"] / ppm ** 2
-        if mesh and mesh.get("area"):
-            sums, weighted = areas if areas else (None, False)
-            g["area_mesh"] = sums[g["index"]] if weighted else mesh["area"] * g["percent"] / 100.0
+    mesh = mesh_json(aid, sess, an, groups, remap)
     excluded = {k_: {"pixels": v, "percent_of_object": 100.0 * v / an.region_pixels}
                 for k_, v in an.excluded.items()}
     tex = None
@@ -184,7 +208,7 @@ def analysis_json(aid, sess):
         "outline": sess.get("outline"),
         "shape": cache["shape"],
         "scale": sess.get("scale"),
-        "mesh": {k_: v for k_, v in mesh.items() if k_ != "obj_path"} if mesh else None,
+        "mesh": mesh,
         "texture": tex,
         "upload_id": sess.get("upload_id"),
         "cached": bool(sess.get("cached")),
@@ -343,9 +367,10 @@ def upload_from_temp(fname):
     sess.files.remove(path)  # the file belongs to the temp-folder cleanup, not to this session
     if sess["has_alpha"]:
         sess["outline"] = {"mode": "alpha"}
-    if meta:
-        sess["mesh"] = {"area": meta.get("area_m2"), "unit": meta.get("unit", "m"), "obj_path": meta.get("obj_path"),
-                        "weighted": bool(meta.get("weighted"))}
+    if meta and meta.get("area_m2"):
+        # A texture written by the pre-v2 3D workflow: its total area, in meters, without texel weights
+        sess["mesh"] = {"area": meta["area_m2"], "unit": meta.get("unit", "m"), "weighted": False}
+        sess["obj_path"] = meta.get("obj_path")
     return sess
 
 

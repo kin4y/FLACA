@@ -32,9 +32,45 @@ def test_home(client):
 
 
 def test_old_urls_redirect(client):
-    for old, new in [("/polygon_cutter", "/cut"), ("/color_analysis", "/color")]:
+    for old, new in [("/polygon_cutter", "/cut"), ("/color_analysis", "/color"), ("/annotator", "/annotate"),
+                     ("/mesh_upload", "/mesh"), ("/color_results/abc", "/color/results/abc"),
+                     ("/view_mesh/abc", "/mesh/view/abc")]:
         r = client.get(old, follow_redirects=False)
-        assert r.status_code in (301, 302, 303, 307, 308) and r.headers["location"] == new
+        assert r.status_code in (301, 302, 303, 307, 308) and r.headers["location"] == new, old
+    for page in ("/color", "/annotate", "/cut", "/mesh"):
+        assert client.get(page).status_code == 200
+
+
+# ---------------------------------------------------------------- error pages
+
+def test_not_found(client):
+    page = client.get("/does-not-exist")
+    assert page.status_code == 404 and "Page not found" in page.text and 'href="/color"' in page.text
+    assert "text/html" in page.headers["content-type"]
+    api = client.get("/api/v1/does-not-exist")
+    assert api.status_code == 404 and api.json()["error"] == "not_found"
+    assert client.get("/static/nope.css").status_code == 404
+    wrong = client.get("/api/v1/analyses")  # POST only
+    assert wrong.status_code == 405 and wrong.json()["error"] == "method_not_allowed"
+
+
+def test_unexpected_errors_are_friendly(app_module, monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    import routers.color
+    import routers.uploads
+
+    def boom(*a, **k):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(routers.color, "render_page", boom)
+    monkeypatch.setattr(routers.uploads, "get_upload", boom)
+    with TestClient(app_module.app, raise_server_exceptions=False) as c:
+        page = c.get("/color")
+        assert page.status_code == 500 and "Something went wrong" in page.text
+        assert "secret" not in page.text and "Traceback" not in page.text
+        api = c.get("/api/v1/uploads/whatever")
+        assert api.status_code == 500 and api.json()["error"] == "server_error"
+        assert "secret" not in api.text
+    assert "secret internal detail" in caplog.text  # the details are in the server log
 
 
 # ---------------------------------------------------------------- polygon cutter
@@ -251,7 +287,8 @@ f 1/1 3/3 4/4
 
 
 def test_mesh_flow(client):
-    assert client.get("/mesh_upload").status_code == 200
+    """The pre-v2 form post: model + texture -> step 2 -> results -> 3D viewer."""
+    assert client.get("/mesh").status_code == 200
     tex = np.zeros((64, 64, 3), np.uint8)
     tex[:, :32] = (180, 90, 60)
     tex[:, 32:] = (60, 90, 160)
@@ -260,16 +297,15 @@ def test_mesh_flow(client):
                     follow_redirects=False)
     assert r.status_code == 303
     loc = r.headers["location"]
-    assert loc.startswith("/color_analysis?preprocessed=")
-    fname = loc.split("=", 1)[1]
-    assert os.path.exists(os.path.join("temp_uploads", fname + ".json"))
+    assert loc.startswith("/color/check/")
+    uid = loc.rsplit("/", 1)[1]
+    info = client.get(f"/api/v1/uploads/{uid}").json()
+    assert info["mesh"]["unit"] == "m" and info["mesh"]["area"] == 2.0  # no unit field: meters, as before v2
 
-    r = _analyze(client, preprocessed_file=fname, k=2)
-    assert r.status_code == 303
-    aid = r.headers["location"].rsplit("/", 1)[1]
+    aid = client.post("/api/v1/analyses", json={"upload_id": uid, "params": {"k": 2}}).json()["id"]
     data = client.get(f"/api/v1/analyses/{aid}").json()
-    assert data["mesh"]["area"] > 0
-    assert abs(sum(c["area_mesh"] for c in data["clusters"]) - data["mesh"]["area"]) < 1e-6
+    assert data["mesh"]["area"] > 0 and data["mesh"]["weighted"]
+    assert abs(sum(c["area_mesh"] for c in data["clusters"]) - data["mesh"]["area"]) < 1e-5
 
     r = client.post("/api/export_mesh_result", data={"bundle_id": aid}, follow_redirects=False)
     assert r.status_code == 303

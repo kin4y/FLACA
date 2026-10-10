@@ -3,9 +3,11 @@
 // hiding and merging colors are applied here at once and saved on the server, so the
 // downloads include them.
 
-import { api, el, fmtInt, isAdvanced, toast } from './app.js';
+import { api, capitalize as cap, el, fmtArea, fmtInt, isAdvanced, toast } from './app.js';
 import { LabelView, loadLabels, loadPhoto } from './labelview.js';
 import { abChart, achroChart, barChart, downloadPng, pieChart } from './charts.js';
+
+export { fmtArea };
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -16,14 +18,6 @@ const TEXTURE_COLORS = [[253, 231, 37], [94, 201, 98], [33, 145, 140], [59, 82, 
 
 const EYE = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
 const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><path stroke="currentColor" stroke-width="2" d="M3 3l18 18"/></svg>';
-
-export function fmtArea(mm2) {
-  if (mm2 >= 1e6) return `${(mm2 / 1e6).toFixed(3)} m²`;
-  if (mm2 >= 100) return `${(mm2 / 100).toFixed(mm2 >= 1e4 ? 1 : 2)} cm²`;
-  return `${mm2.toFixed(1)} mm²`;
-}
-
-const cap = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
 export async function initResults({ analysisUrl }) {
   const status = $('#view-status');
@@ -81,8 +75,23 @@ export async function initResults({ analysisUrl }) {
   // ---------------------------------------------------------------- the color list
   const list = $('#cluster-list');
   let dragFrom = null;
+  let mergeFrom = null;   // keyboard merge: M on a color, then Enter on the color to merge it into
 
   function renderList() {
+    // keep the keyboard focus on the same row (or its button) across the rebuild
+    const active = document.activeElement;
+    const focusRow = active && list.contains(active) ? active.closest('.cluster') : null;
+    const focusIndex = focusRow ? focusRow.dataset.index : null;
+    const focusEye = !!(active && active.classList && active.classList.contains('eye'));
+    renderRows();
+    if (focusIndex !== null) {
+      const r = list.querySelector(`.cluster[data-index="${focusIndex}"]`);
+      const target = r && (focusEye ? r.querySelector('.eye') : r);
+      if (target) target.focus();
+    }
+  }
+
+  function renderRows() {
     list.textContent = '';
     if (state.grouping === 'texture') {
       textureGroups.forEach((g, i) => list.append(row({ index: i, rgb: g.rgb, title: cap(g.name), sub: `${g.label} · roughness ${g.roughness}`,
@@ -92,7 +101,7 @@ export async function initResults({ analysisUrl }) {
     groups.forEach(g => {
       const extra = [];
       if (g.area_mm2 !== undefined) extra.push(fmtArea(g.area_mm2));
-      if (g.area_mesh !== undefined && data.mesh) extra.push(meshArea(g.area_mesh));
+      if (g.area_mesh_mm2 !== undefined) extra.push(`${fmtArea(g.area_mesh_mm2)} · ${g.percent_surface.toFixed(1)} % of surface`);
       const sub = [g.label, g.munsell ? `≈ ${g.munsell}` : null, isAdvanced() && g.stats ? `${g.stats.patches} patches` : null]
         .filter(Boolean).join(' · ');
       list.append(row({ index: g.index, rgb: g.rgb, title: cap(g.name), sub, pct: g.percent, extra, hidden: g.hidden,
@@ -103,8 +112,9 @@ export async function initResults({ analysisUrl }) {
   function row(item, editable) {
     const li = el('li', { class: 'cluster', tabindex: 0, 'data-index': item.index, role: 'button',
       'aria-pressed': String(state.selected === item.index), draggable: editable ? 'true' : null,
-      title: editable ? 'Click: highlight · double-click the name: rename · drag onto another color: merge' : null });
+      title: editable ? 'Click: highlight · double-click the name or F2: rename · drag onto another color, or press M and then Enter on the other color: merge' : null });
     li.classList.toggle('active', state.selected === item.index);
+    li.classList.toggle('drop-target', editable && mergeFrom === item.index);
     li.classList.toggle('hidden-cluster', !!item.hidden);
     const eye = editable ? el('button', { class: 'eye', type: 'button', 'aria-label': item.hidden ? 'Show this color' : 'Hide this color',
       title: item.hidden ? 'Show' : 'Hide' }) : el('span');
@@ -133,8 +143,23 @@ export async function initResults({ analysisUrl }) {
       el('span', { class: 'pct' }, `${item.pct.toFixed(1)} %`, item.extra.length ? el('small', { text: item.extra.join(' · ') }) : null));
     li.addEventListener('click', () => select(item.index));
     li.addEventListener('keydown', e => {
+      if (e.target !== li) return;  // keys in the row's own buttons and inputs
+      if (editable && mergeFrom !== null && (e.key === 'Enter' || e.key === 'Escape')) {
+        e.preventDefault();
+        const from = mergeFrom;
+        mergeFrom = null;
+        if (e.key === 'Enter' && from !== item.index) merge(item.index, from);
+        else renderList();
+        return;
+      }
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(item.index); }
       if (e.key === 'F2' && editable) { e.preventDefault(); rename(item.index, name); }
+      if ((e.key === 'm' || e.key === 'M') && editable && groups.length > 1) {
+        e.preventDefault();
+        mergeFrom = item.index;
+        renderList();
+        toast(`Merging ${byIndex.get(item.index).label}: go to the color to merge it into and press Enter (Esc cancels).`, 'info', 6000);
+      }
     });
     if (editable) {
       name.addEventListener('dblclick', e => { e.stopPropagation(); rename(item.index, name); });
@@ -185,24 +210,30 @@ export async function initResults({ analysisUrl }) {
   function select(i) {
     state.selected = state.selected === i && state.mode !== 'original' ? null : i;
     if (state.mode === 'original') state.mode = 'highlight';
-    redraw();
-  }
-
-  function meshArea(v) {
-    const u = (data.mesh && data.mesh.unit) || 'm';
-    return `${v.toPrecision(4)} ${u}²`;
+    showSelection();
   }
 
   // ---------------------------------------------------------------- views
+  /** Everything after the data changed (edits, grouping). */
   function redraw() {
+    renderList();
+    renderTables();
+    showSelection();
+  }
+
+  /** Only the selection or the view mode changed: the rows stay (a rebuilt row would lose a double-click). */
+  function showSelection() {
     view.render(state.mode, state.selected);
     $$('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === state.mode)));
-    renderList();
+    $$('#cluster-list .cluster').forEach(li => {
+      const on = Number(li.dataset.index) === state.selected;
+      li.classList.toggle('active', on);
+      li.setAttribute('aria-pressed', String(on));
+    });
     drawCharts();
-    renderTables();
   }
-  $$('[data-view]').forEach(b => b.addEventListener('click', () => { state.mode = b.dataset.view; redraw(); }));
-  $('#view-all').addEventListener('click', () => { state.selected = null; if (state.mode === 'original') state.mode = 'highlight'; redraw(); });
+  $$('[data-view]').forEach(b => b.addEventListener('click', () => { state.mode = b.dataset.view; showSelection(); }));
+  $('#view-all').addEventListener('click', () => { state.selected = null; if (state.mode === 'original') state.mode = 'highlight'; showSelection(); });
 
   if (data.texture) {
     $('#grouping').hidden = false;
@@ -243,7 +274,7 @@ export async function initResults({ analysisUrl }) {
   canvas.addEventListener('mouseleave', () => { tip.hidden = true; });
   canvas.addEventListener('click', ev => {
     const lab = view.labelAt(...view.eventToPixel(ev));
-    if (lab !== null) { state.selected = lab; if (state.mode === 'original') state.mode = 'highlight'; redraw(); }
+    if (lab !== null) { state.selected = lab; if (state.mode === 'original') state.mode = 'highlight'; showSelection(); }
   });
 
   // ---------------------------------------------------------------- side cards (static)
@@ -253,17 +284,41 @@ export async function initResults({ analysisUrl }) {
   if (data.object_pixels !== data.total) kv('Object pixels', fmtInt(data.object_pixels));
   for (const [why, v] of Object.entries(data.excluded)) kv(`Left out: ${why}`, `${fmtInt(v.pixels)} (${v.percent_of_object.toFixed(1)} %)`);
   const o = data.outline || {};
-  kv('Outline', { alpha: 'transparent background', auto: o.detection && o.detection.method === 'smart' ? 'smart selection' : 'detected automatically',
+  kv('Outline', data.mesh ? 'the texture pixels the model uses' : { alpha: 'transparent background',
+    auto: o.detection && o.detection.method === 'smart' ? 'smart selection' : 'detected automatically',
     polygons: 'drawn by hand', none: 'whole image' }[o.mode] || '—');
-  kv('Image', `${data.image.width} × ${data.image.height} px`);
+  kv(data.mesh ? 'Texture' : 'Image', `${data.image.width} × ${data.image.height} px`);
   if (Object.keys(data.excluded).length) $('#excluded-legend').hidden = false;
   if (data.scale) $('#area-unit').textContent = 'areas from your scale';
+  if (data.mesh) $('#area-unit').textContent = 'areas on the 3D surface';
 
-  if (data.mesh && data.mesh.area) {
+  // ---------------------------------------------------------------- 3D model
+  function renderMesh() {
+    const m = data.mesh;
+    if (!m || !m.area) return;
     $('#mesh-card').hidden = false;
-    $('#mesh-text').textContent = `Total surface of the model: ${meshArea(data.mesh.area)}` +
-      (data.mesh.weighted ? ' (each texture pixel weighted by the surface it covers).' : '.');
+    const box = $('#mesh-kv');
+    box.textContent = '';
+    const add = (dt, dd) => box.append(el('dt', { text: dt }), el('dd', { text: dd }));
+    add('Model surface', fmtArea(m.area_mm2));
+    if (Math.abs(m.measured_area - m.area) > 1e-5 * m.area) add('Measured surface', fmtArea(m.measured_area_mm2));
+    if (m.faces) add('Triangles', fmtInt(m.faces));
+    $('#mesh-unit').value = m.unit;
+    $('#mesh-note').textContent = m.weighted
+      ? 'Areas and surface shares weight every texture pixel by the surface it covers on the model. The percentages in the list count texture pixels.'
+      : 'This texture came from an older version of FLACA: areas are estimated from the share of texture pixels.';
+    const link = $('#mesh-view');
+    link.hidden = !m.viewer_url;
+    if (m.viewer_url) link.href = m.viewer_url;
   }
+  renderMesh();
+  $('#mesh-unit').addEventListener('change', async ev => {
+    try {
+      useData(await api(`${analysisUrl}/mesh`, { method: 'PUT', json: { unit: ev.target.value } }));
+      renderMesh();
+      redraw();
+    } catch (e) { toast(e.message, 'error'); }
+  });
 
   if (data.shape) {
     $('#shape-card').hidden = false;

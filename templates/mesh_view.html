@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Colors on the 3D model{% endblock %}
+{% block head %}
+<style>
+  .mesh-layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 1.25rem; align-items: start; }
+  @media (max-width: 1000px) { .mesh-layout { grid-template-columns: minmax(0, 1fr); } }
+  .viewer { position: relative; height: 70vh; min-height: 420px; border-radius: var(--radius); overflow: hidden;
+    border: 1px solid var(--border); background: var(--surface-2); }
+  .viewer canvas { display: block; width: 100%; height: 100%; cursor: grab; outline: none; }
+  .viewer canvas:active { cursor: grabbing; }
+  .viewer .message { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 2rem; text-align: center; }
+</style>
+{% endblock %}
+{% block main %}
+<ol class="steps" aria-label="Steps">
+  <li class="done"><span class="num">1</span> Upload the model</li>
+  <li class="done"><span class="num">2</span> Check the settings</li>
+  <li class="current"><span class="num">3</span> Results on the model</li>
+</ol>
+<div class="page-head">
+  <div>
+    <h1>Colors on the 3D model</h1>
+    <p>Drag to turn the model, scroll to zoom, right-drag to move it. Click a color to highlight it.</p>
+  </div>
+  <div class="row">
+    <a class="btn" href="/color/results/{{ aid }}">Back to the results</a>
+  </div>
+</div>
+<div class="mesh-layout">
+  <section class="card" aria-label="3D view">
+    <div class="stage-bar">
+      <div class="segmented" role="group" aria-label="What the model shows">
+        <button type="button" data-view="original">Photo texture</button>
+        <button type="button" data-view="map" aria-pressed="true">Color map</button>
+        <button type="button" data-view="highlight">Highlight</button>
+      </div>
+      <div class="row">
+        <label class="check" style="margin: 0" title="Without light and shadow: every point shows exactly its texture color">
+          <input type="checkbox" id="flat"> <span>Exact colors (no shading)</span></label>
+        <button class="btn small" type="button" id="reset-view" title="Show the whole model again">Reset view</button>
+      </div>
+    </div>
+    <div class="viewer" id="viewer"></div>
+    <p class="small muted" id="viewer-status" role="status" style="margin: 0.5rem 0 0">Loading the model…</p>
+  </section>
+  <aside class="stack">
+    <section class="card" aria-labelledby="legend-h">
+      <div class="card-title"><h2 id="legend-h">Colors and areas</h2><button class="btn small" type="button" id="show-all">Show all</button></div>
+      <ul class="clusters" id="legend"></ul>
+    </section>
+    <section class="card" aria-labelledby="model-h">
+      <h2 id="model-h">Model</h2>
+      <dl class="kv" id="model-kv"></dl>
+      <p class="small muted" id="model-note" style="margin: 0.6rem 0 0"></p>
+    </section>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/vendor/three-0.126.0/three.min.js"></script>
+<script src="/static/vendor/three-0.126.0/OBJLoader.js"></script>
+<script src="/static/vendor/three-0.126.0/OrbitControls.js"></script>
+<script type="module">
+  import { initMeshView } from '/static/js/mesh_view.js?v={{ asset_version }}';
+  initMeshView({ analysisUrl: '/api/v1/analyses/{{ aid }}' });
+</script>
+{% endblock %}

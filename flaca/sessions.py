@@ -27,11 +27,15 @@ class Session(dict):
         self.lock = threading.RLock()  # serializes work on one session
 
     def add_file(self, path):
-        self.files.append(path)
+        if path not in self.files:
+            self.files.append(path)
         return path
 
-    def delete_files(self):
+    def delete_files(self, keep=()):
+        """Deletes the session's files, except those in `keep` (still used by another session)."""
         for p in self.files:
+            if p in keep:
+                continue
             try:
                 os.remove(p)
             except OSError:
@@ -81,7 +85,15 @@ class SessionStore:
     def _drop(self, sid):
         s = self._items.pop(sid, None)
         if s is not None:
-            s.delete_files()
+            s.delete_files(keep=self._files())
+
+    def _files(self):
+        return {p for s in self._items.values() for p in s.files}
+
+    def files(self):
+        """Paths of every file that belongs to a live session."""
+        with self._lock:
+            return self._files()
 
     def _enforce_limit(self, kind):
         same = [sid for sid, s in self._items.items() if s.kind == kind]

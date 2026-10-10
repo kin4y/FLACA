@@ -128,20 +128,22 @@ def _trim(store: dict):
 
 def cleanup_once(stores=()):
     from config import STATIC_DIR, TEMP_DIR
-    cutoff = time.time() - MAX_AGE_SEC
-    for d in (STATIC_DIR, TEMP_DIR):
-        for name in os.listdir(d):
-            path = os.path.join(d, name)
-            try:
-                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                    os.remove(path)
-            except OSError:
-                pass
     for store in stores:
         if isinstance(store, SessionStore):
             store.cleanup()
         else:
             _trim(store)
+    # Old files go, unless a session that is still in use needs them (its own expiry deletes them)
+    in_use = {os.path.abspath(p) for store in stores if isinstance(store, SessionStore) for p in store.files()}
+    cutoff = time.time() - MAX_AGE_SEC
+    for d in (STATIC_DIR, TEMP_DIR):
+        for name in os.listdir(d):
+            path = os.path.join(d, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff and os.path.abspath(path) not in in_use:
+                    os.remove(path)
+            except OSError:
+                pass
 
 
 async def cleanup_loop(stores=(), interval_sec=600):

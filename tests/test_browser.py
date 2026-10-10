@@ -36,7 +36,8 @@ def live_server(app_module):
 def browser():
     with playwright.sync_playwright() as p:
         try:
-            b = p.chromium.launch()
+            # SwiftShader: software WebGL for the 3D viewer in headless Chromium
+            b = p.chromium.launch(args=["--enable-unsafe-swiftshader"])
         except Exception as e:  # browsers not downloaded
             pytest.skip(f"Chromium not available: {e}")
         yield b
@@ -52,6 +53,12 @@ def page(browser):
     pg.on("console", lambda m: pg.errors.append(m.text) if m.type == "error" else None)
     yield pg
     ctx.close()
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONTRAST_AUDIT = open(os.path.join(HERE, "js", "contrast_audit.js")).read()
+# The browser logs failed requests itself; these are expected where a test provokes them
+EXPECTED_HTTP = "Failed to load resource: the server responded with a status of"
 
 
 def canvas_signature(page, canvas_id="view-canvas"):
@@ -150,3 +157,213 @@ def test_cutter_detect_edit_and_handoff(live_server, page):
     page.wait_for_url("**/color/check/**", timeout=15000)
     page.wait_for_function("document.getElementById('outline-msg').textContent.includes('Your own outline')", timeout=15000)
     assert not page.errors, page.errors
+
+
+def open_results(page, live_server, k=4):
+    upload_and_check(page, live_server, "sherd_photo.jpg")
+    page.fill("#k", str(k))
+    page.click("#btn-good")
+    page.wait_for_url("**/color/results/**", timeout=20000)
+    page.wait_for_function("window.flacaResults !== undefined", timeout=15000)
+
+
+def results_clusters(page):
+    return page.evaluate("window.flacaResults.data.clusters.map(c => ({index: c.index, label: c.label, name: c.name, "
+                         "percent: c.percent, members: c.members, hidden: c.hidden}))")
+
+
+def test_results_rename_merge_hide(live_server, page):
+    open_results(page, live_server, k=4)
+    before = results_clusters(page)
+    rows = page.locator("#cluster-list .cluster")
+    assert rows.count() == 4
+
+    # rename: double-click the name, type, Enter
+    rows.nth(0).locator(".name").dblclick()
+    page.keyboard.type("Slip")  # the name is selected when the field opens
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.flacaResults.data.clusters[0].name === 'Slip'")
+    assert rows.nth(0).locator(".name").inner_text() == "Slip"
+
+    # merge: drag the third color onto the second
+    rows.nth(2).drag_to(rows.nth(1))
+    page.wait_for_function("window.flacaResults.data.clusters.length === 3", timeout=10000)
+    after = results_clusters(page)
+    merged = next(c for c in after if len(c["members"]) == 2)
+    assert merged["members"] == sorted([before[1]["index"], before[2]["index"]])
+    assert abs(merged["percent"] - (before[1]["percent"] + before[2]["percent"])) < 1e-9
+    assert abs(sum(c["percent"] for c in after) - 100) < 1e-6
+    assert page.locator("#cluster-list .cluster").count() == 3
+    assert page.locator("#chart-share svg path").count() == 3
+
+    # undo from the message, then merge again with the keyboard: M, then Enter on the target
+    page.locator(".toast button", has_text="Undo").click()
+    page.wait_for_function("window.flacaResults.data.clusters.length === 4", timeout=10000)
+    page.locator("#cluster-list .cluster").nth(3).focus()
+    page.keyboard.press("m")
+    page.keyboard.press("Shift+Tab")   # the eye button of the same row
+    page.keyboard.press("Shift+Tab")   # the row above
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.flacaResults.data.clusters.length === 3", timeout=10000)
+    keyed = next(c for c in results_clusters(page) if len(c["members"]) == 2)
+    assert keyed["members"] == sorted([before[2]["index"], before[3]["index"]])
+
+    # hide a color: the views skip it, the numbers stay
+    page.locator("#cluster-list .cluster").nth(0).locator(".eye").click()
+    page.wait_for_function("window.flacaResults.data.clusters[0].hidden === true")
+    assert page.locator("#cluster-list .cluster.hidden-cluster").count() == 1
+
+    # the edits are kept on the server: a reload shows them, and the downloads include them
+    page.reload()
+    page.wait_for_function("window.flacaResults !== undefined", timeout=15000)
+    assert [c["name"] for c in results_clusters(page)][0] == "Slip"
+    assert page.locator("#cluster-list .cluster").count() == 3
+    aid = page.url.rsplit("/", 1)[1]
+    csv = page.request.get(f"{live_server}/api/v1/analyses/{aid}/export.csv").text()
+    assert "Slip" in csv and " + " in csv
+    assert not page.errors, page.errors
+
+
+def test_annotator_end_to_end(live_server, page):
+    A = "window.flacaAnnotate"
+    page.goto(f"{live_server}/annotate")
+    page.set_input_files("#drop-input", os.path.join(DATA, "sherd_photo.jpg"))
+    page.wait_for_function(f"{A}.S.dist !== null", timeout=20000)
+
+    # eyedropper on the middle of the sherd
+    page.click("#btn-pick")
+    box = page.locator("#canvas").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    assert page.locator("#loupe").is_visible() and page.inner_text("#loupe-hex").startswith("#")
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.wait_for_function("document.getElementById('hex').value !== '#3498db'", timeout=10000)
+    picked = page.input_value("#hex")
+    page.wait_for_function(f"{A}.S.loaded.dist && {A}.S.loaded.dist.includes('{picked}')", timeout=10000)
+    page.keyboard.press("Escape")
+
+    # the tolerance preview is computed in the browser: no server request while it moves
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+    sig = canvas_signature(page, "canvas")
+    for v in ("4", "16", "20"):
+        page.locator("#tol").fill(v)
+    assert requests == [], requests
+    assert canvas_signature(page, "canvas") != sig
+    stats = page.inner_text("#sel-stats")
+    assert "of the image" in stats and "of the object" in stats
+    preview_pct = float(stats.split("Selected: ")[1].split(" %")[0])
+
+    # saving selects the same pixels as the preview
+    page.fill("#cat-name", "Body")
+    page.click("#btn-save")
+    page.wait_for_function(f"{A}.S.order.length === 1")
+    saved = page.evaluate(f"{A}.S.layers['Body'].total_pct")
+    assert abs(saved - preview_pct) < 0.01
+
+    # a second category, undo and redo it
+    page.fill("#hex", "#c8c8c4")
+    page.press("#hex", "Enter")
+    page.wait_for_function(f"{A}.S.loaded.dist.includes('#c8c8c4')", timeout=10000)
+    page.fill("#cat-name", "Background")
+    page.click("#btn-save")
+    page.wait_for_function(f"{A}.S.order.length === 2")
+    page.click("#btn-undo")
+    page.wait_for_function(f"{A}.S.order.length === 1")
+    page.keyboard.press("Control+Shift+z")
+    page.wait_for_function(f"{A}.S.order.length === 2")
+
+    # every view draws without errors; the categories view uses the saved masks
+    for v in ("photo", "heat", "isolate", "categories", "highlight"):
+        page.click(f".segmented [data-view={v}]")
+    page.wait_for_function(f"{A}.S.cats !== null")
+
+    # adjustments with a reset per slider
+    page.click("#adj-card summary")
+    page.locator("#adj-con").fill("1.4")
+    page.wait_for_function(f"JSON.parse({A}.S.loaded.adj).con === 1.4", timeout=10000)
+    assert page.is_enabled("[data-reset=con]")
+    page.click("[data-reset=con]")
+    page.wait_for_function(f"JSON.parse({A}.S.loaded.adj).con === 1", timeout=10000)
+    assert not page.is_enabled("[data-reset=con]")
+
+    # report preview and the PDF
+    page.click("#btn-report")
+    page.wait_for_function("document.querySelectorAll('#report-body h3').length === 2", timeout=15000)
+    href = page.get_attribute("#report-pdf", "href")
+    assert page.request.get(f"{live_server}{href}").body()[:4] == b"%PDF"
+    page.click("#report-cancel")
+    assert not page.errors, page.errors
+
+
+def test_mesh_upload_to_viewer(live_server, page, tmp_path):
+    import test_mesh
+    obj, tex = tmp_path / "two.obj", tmp_path / "tex.png"
+    obj.write_bytes(test_mesh.TWO_SQUARES_OBJ)
+    tex.write_bytes(test_mesh._texture_png())
+    page.goto(f"{live_server}/mesh")
+    page.set_input_files("#obj", str(obj))
+    page.set_input_files("#tex", str(tex))
+    page.check("input[name=unit][value=cm]")
+    page.click("#btn-upload")
+    page.wait_for_url("**/color/check/**", timeout=15000)
+    assert "texture of your 3D model" in page.inner_text("#outline-msg")
+    assert page.locator("#btn-scale").is_hidden()
+    page.wait_for_function("document.getElementById('k-suggest').textContent.includes('We found')", timeout=20000)
+    page.fill("#k", "2")
+    page.click("#btn-good")
+    page.wait_for_function("window.flacaResults !== undefined", timeout=20000)
+    assert "50.0 % of surface" in page.inner_text("#cluster-list")
+    page.select_option("#mesh-unit", "mm")
+    page.wait_for_function("window.flacaResults.data.mesh.unit === 'mm'")
+    page.click("#mesh-view")
+    page.wait_for_url("**/mesh/view/**", timeout=15000)
+    page.wait_for_function("window.flacaMesh !== undefined && (!window.flacaMesh.webgl || window.flacaMesh.meshes.length > 0)",
+                           timeout=20000)
+    legend = page.inner_text("#legend")
+    assert legend.count("1.00 mm²") == 2 and legend.count("50.0 % of surface") == 2
+    page.locator("#legend .cluster").nth(1).click()
+    assert page.evaluate("window.flacaMesh.state.mode") == "highlight"
+    assert not page.errors, page.errors
+
+
+def test_layout_and_contrast(live_server, browser):
+    """Every page: no horizontal scrolling at 1280 px or in a narrow window, and WCAG AA text contrast,
+    in both themes and both modes."""
+    import test_mesh
+    ctx = browser.new_context()
+    rq = ctx.request
+    up = rq.post(f"{live_server}/api/v1/uploads", multipart={"file": {"name": "s.jpg", "mimeType": "image/jpeg",
+                                                                     "buffer": open(os.path.join(DATA, "sherd_photo.jpg"), "rb").read()}}).json()
+    rq.post(f"{live_server}/api/v1/uploads/{up['id']}/detect", data={})
+    aid = rq.post(f"{live_server}/api/v1/analyses", data={"upload_id": up["id"], "params": {"k": 4, "exclude_edge_px": 8}}).json()["id"]
+    m = rq.post(f"{live_server}/api/v1/meshes", multipart={
+        "unit": "cm", "obj_file": {"name": "a.obj", "mimeType": "text/plain", "buffer": test_mesh.TWO_SQUARES_OBJ},
+        "tex_file": {"name": "t.png", "mimeType": "image/png", "buffer": test_mesh._texture_png()}}).json()
+    maid = rq.post(f"{live_server}/api/v1/analyses", data={"upload_id": m["id"], "params": {"k": 2}}).json()["id"]
+    ctx.close()
+    pages = {"/": None, "/color": None, f"/color/check/{up['id']}?detect=0": "check", f"/color/results/{aid}": "results",
+             f"/cut?upload={up['id']}": None, "/annotate": None, "/mesh": None, f"/mesh/view/{maid}": "mesh",
+             f"/color/results/{maid}": "results", "/no-such-page": None}
+    problems = []
+    for scheme in ("light", "dark"):
+        for advanced in (False, True):
+            for width in (1280, 768):
+                ctx = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=scheme)
+                ctx.add_init_script(f"try {{ localStorage.setItem('flaca-advanced', '{int(advanced)}'); }} catch (e) {{}}")
+                pg = ctx.new_page()
+                for path, kind in pages.items():
+                    pg.goto(f"{live_server}{path}")
+                    if kind == "check":
+                        pg.wait_for_function("document.getElementById('k-suggest').textContent.includes('We found')", timeout=20000)
+                    elif kind == "results":
+                        pg.wait_for_function("window.flacaResults !== undefined", timeout=15000)
+                    elif kind == "mesh":
+                        pg.wait_for_function("window.flacaMesh !== undefined", timeout=20000)
+                    where = f"{path} ({scheme}, {'advanced' if advanced else 'easy'}, {width} px)"
+                    sw, cw = pg.evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth]")
+                    if sw > cw + 1:
+                        problems.append(f"{where}: scrolls sideways ({sw} > {cw} px)")
+                    for bad in pg.evaluate(CONTRAST_AUDIT):
+                        problems.append(f"{where}: contrast {bad['ratio']} < {bad['need']} for '{bad['text']}' ({bad['where']})")
+                ctx.close()
+    assert not problems, "\n".join(problems)

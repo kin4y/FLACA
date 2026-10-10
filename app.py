@@ -6,7 +6,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 import uvicorn
 
 from config import STATIC_DIR, TEMP_DIR
@@ -60,6 +61,32 @@ async def validation_error(request: Request, exc: RequestValidationError):
     return JSONResponse({"error": "bad_request", "message": "Some values are missing or invalid: " + ", ".join(fields)},
                         status_code=400)
 
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    if exc.status_code == 404:
+        return web.friendly_error(request, 404, "not_found", "Page not found",
+                                  "There is nothing at this address. It may have been mistyped, or the link is old.",
+                                  show_tools=True)
+    if exc.status_code == 405:
+        return web.friendly_error(request, 405, "method_not_allowed", "This address cannot be opened directly",
+                                  "This address is used by FLACA's pages in the background. Please start from a tool.",
+                                  show_tools=True)
+    detail = exc.detail if isinstance(exc.detail, str) else "The request could not be handled."
+    resp = web.friendly_error(request, exc.status_code, "http_error", "The request could not be handled", detail)
+    for k, v in (exc.headers or {}).items():
+        resp.headers[k] = v
+    return resp
+
+
+@app.exception_handler(Exception)
+async def server_error(request: Request, exc: Exception):
+    """Anything unexpected: the details go to the server log, the user gets a plain message."""
+    _log.error("Unexpected error in %s %s", request.method, request.url.path, exc_info=exc)
+    return web.friendly_error(request, 500, "server_error", "Something went wrong",
+                              "FLACA ran into an unexpected problem. Please try again; if it keeps happening, "
+                              "start over with the image. The details were written to the server log.")
+
 # Mount Static Directories
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 app.mount("/static", StaticFiles(directory=ASSETS_DIR), name="static")
@@ -72,17 +99,11 @@ app.include_router(polygon.router)
 app.include_router(color.router)
 if hosting.ENABLE_MESH:
     app.include_router(mesh_3d.router)
-app.include_router(annotator.router)
+app.include_router(annotator.pages)
+app.include_router(annotator.api, prefix="/api/v1/annotator")
+# The pre-v2 annotator URLs: the same endpoints (not listed twice in the API docs)
+app.include_router(annotator.api, prefix="/annotator", include_in_schema=False)
 
-
-@app.get("/annotate")
-async def annotate_alias():
-    return RedirectResponse("/annotator", status_code=303)
-
-
-@app.get("/mesh")
-async def mesh_alias():
-    return RedirectResponse("/mesh_upload", status_code=303)
 
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):

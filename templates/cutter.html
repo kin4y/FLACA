@@ -13,7 +13,6 @@
   .swatches button { aspect-ratio: 1; border-radius: 5px; border: 2px solid var(--border-strong); cursor: pointer; padding: 0; }
   .swatches button[aria-pressed="true"] { outline: 3px solid var(--primary); outline-offset: 1px; }
   .keys { font-size: 0.8rem; color: var(--text-sub); margin: 0; padding-left: 1.1rem; }
-  .keys kbd { font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 4px; padding: 0 0.3rem; background: var(--surface-2); }
 </style>
 {% endblock %}
 {% block main %}
@@ -80,7 +79,7 @@
         <li>Click to add points; click the first point or press <kbd>C</kbd> to close.</li>
         <li>Drag a point to move it; click on a line to add a point.</li>
         <li>Right-click a point to delete it.</li>
-        <li>Scroll to zoom; drag with the middle button or <kbd>Space</kbd> + drag to move.</li>
+        <li>Scroll to zoom; drag with the middle button, <kbd>Space</kbd> + drag or the arrow keys to move.</li>
         <li><kbd>N</kbd> new outline · <kbd>Del</kbd> delete selected · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Esc</kbd> stop drawing</li>
       </ul>
     </section>
