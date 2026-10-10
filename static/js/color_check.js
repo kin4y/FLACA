@@ -83,6 +83,9 @@ function showOutline() {
   } else if (o.mode === 'polygons') {
     msg.textContent = 'Your own outline is used.';
     msg.classList.add('ok');
+  } else if (o.mode === 'mask') {
+    msg.textContent = 'The outline of an earlier analysis is used.';
+    msg.classList.add('ok');
   } else if (o.mode === 'auto' && d) {
     msg.textContent = d.message + (d.n_objects > 1 ? ` (${d.n_objects} objects)` : '');
     badge.hidden = false;
@@ -304,6 +307,27 @@ form.addEventListener('input', syncForm);
 form.addEventListener('change', syncForm);
 
 $('btn-reset').addEventListener('click', () => { writeParams(page.defaults); kTouched = false; suggestK(); });
+
+// ---------------------------------------------------------------- repeat an earlier analysis (its JSON export)
+
+$('btn-repeat').addEventListener('click', () => $('repeat-file').click());
+$('repeat-file').addEventListener('change', async ev => {
+  const f = ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  let saved;
+  try { saved = JSON.parse(await f.text()); } catch (e) { toast('This file is not a FLACA JSON export.', 'error'); return; }
+  const run = settingsOnly => api('/api/v1/analyses/reproduce', { json: { upload_id: upload.id, reproduce: saved, settings_only: settingsOnly } });
+  const b = busy($('stage'), 'Repeating the analysis…');
+  try {
+    location.href = (await run(false)).url;
+  } catch (e) {
+    if (e.status === 409 && confirm(`${e.message}\n\nUse only its settings for this image?`)) {
+      try { location.href = (await run(true)).url; return; } catch (e2) { toast(e2.message, 'error'); }
+    } else if (e.status !== 409) toast(e.message, 'error');
+    b.done();
+  }
+});
 
 form.addEventListener('submit', async ev => {
   ev.preventDefault();

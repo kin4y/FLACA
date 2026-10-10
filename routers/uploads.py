@@ -94,7 +94,40 @@ def outline_json(sess):
     out = {"mode": o["mode"], "polygons": o.get("polygons") or (d.polygons if d and o["mode"] == "auto" else [])}
     if d is not None:
         out["detection"] = d.to_json()
+    for key in ("multi", "points", "source"):
+        if key in o:
+            out[key] = o[key]
     return out
+
+
+def restore_outline(sess, outline, mask=None):
+    """Sets the outline an earlier analysis used (see /api/v1/analyses/reproduce).
+
+    With `mask` (the exact analyzed area of that analysis) the result is the same however the
+    outline was made; without it the outline is made again the same way.
+    """
+    mode = (outline or {}).get("mode") or "none"
+    if mask is not None:
+        polys = mask_polygons(mask, mask.shape[1] / sess["width"])
+        sess["outline"] = {"mode": "mask", "polygons": polys, "source": "an earlier analysis"}
+        sess["outline_mask"] = mask
+    elif mode == "polygons":
+        polys = [p for p in outline.get("polygons") or [] if len(p) >= 3]
+        if not polys:
+            raise UploadProblem("The saved outline has no polygons.")
+        sess["outline"] = {"mode": "polygons", "polygons": polys}
+    elif mode == "auto":
+        if outline.get("detection") == "smart":
+            raise UploadProblem("This outline was made with smart selection and needs the outline mask, "
+                                "which this file does not contain.")
+        pic = get_picture(sess)
+        det = detect_object(pic.rgb, pic.alpha if sess["has_alpha"] else None, multi=bool(outline.get("multi")))
+        if det.method == "none":
+            raise UploadProblem("The object could not be found again in this image.")
+        sess["detection"] = det
+        sess["outline"] = {"mode": "auto", "multi": bool(outline.get("multi"))}
+    else:  # "alpha" or "none": the whole (visible) image
+        sess["outline"] = {"mode": "alpha" if sess["has_alpha"] else "none"}
 
 
 # ------------------------------------------------------------------------------------------ uploads
@@ -150,12 +183,13 @@ def detect(uid: str, req: DetectReq = DetectReq()):
         pic = get_picture(sess)
         det = detect_object(pic.rgb, pic.alpha if sess["has_alpha"] else None, multi=req.multi)
     sess["detection"] = det
+    sess["detect_multi"] = bool(req.multi)
     if det.method == "none":
         sess["outline"] = {"mode": "none"}
     elif det.method == "alpha":
         sess["outline"] = {"mode": "alpha"}
     else:
-        sess["outline"] = {"mode": "auto"}
+        sess["outline"] = {"mode": "auto", "multi": bool(req.multi)}
     return upload_json(sess)
 
 
@@ -175,7 +209,7 @@ def set_outline(uid: str, req: OutlineReq):
     elif req.mode == "auto":
         if sess.get("detection") is None or sess["detection"].method == "none":
             raise UploadProblem("There is no detected outline to use.")
-        sess["outline"] = {"mode": "auto"}
+        sess["outline"] = {"mode": "auto", "multi": bool(sess.get("detect_multi"))}
     elif req.mode == "none":
         sess["outline"] = {"mode": "alpha" if sess["has_alpha"] else "none"}
     else:
@@ -184,7 +218,8 @@ def set_outline(uid: str, req: OutlineReq):
 
 
 def object_mask(sess):
-    """Full-resolution bool mask of the chosen outline, or None for the whole image.
+    """Bool mask of the chosen outline (full resolution, except a "mask" outline: see below), or None
+    for the whole image.
 
     (Transparent pixels are never analyzed, so an "alpha" outline needs no mask.)
     """
@@ -198,6 +233,10 @@ def object_mask(sess):
         if cached is None or cached[0] is not det:
             sess["_full_mask"] = (det, det.full_mask(pic.size, rgb=pic.rgb))
         return sess["_full_mask"][1]
+    if o["mode"] == "mask" and sess.get("outline_mask") is not None:
+        # as saved, at the resolution of the analysis it came from: the pipeline fits masks to its
+        # own resolution, so a mask of an analysis with shrink_img < 1 is used without resampling
+        return sess["outline_mask"]
     return None
 
 
@@ -227,7 +266,7 @@ def suggest(uid: str):
         pic = get_picture(sess)
         prep = get_prepared(pic, sess["digest"])
         m = object_mask(sess)
-        valid = pic.valid if m is None else (pic.valid & m)
+        valid = pic.valid if m is None else (pic.valid & resize_mask(m, pic.size))
         inv = prep.inverse[valid.reshape(-1)]
         if inv.size == 0:
             raise UploadProblem("The outline contains no pixels.")
@@ -309,5 +348,5 @@ def smart_select(uid: str, req: SmartReq):
                     "Smart selection: click more points to refine (right-click or Alt-click marks background).",
                     n_objects=len(polys))
     sess["detection"] = det
-    sess["outline"] = {"mode": "auto"}
+    sess["outline"] = {"mode": "auto", "points": [[float(x), float(y), 1 if lab > 0 else 0] for x, y, lab in req.points]}
     return upload_json(sess)

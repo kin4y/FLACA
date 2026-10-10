@@ -20,7 +20,7 @@ from flaca.edits import EditError, apply_edits, clean_edits, remap_labels
 from flaca.io import ImageLoadError
 from flaca.mesh import UNITS_MM, resample_weights
 from flaca.params import DEFAULTS, ColorParams, ParamError
-from flaca.pipeline import cached_analysis
+from flaca.pipeline import NOT_ANALYZED, cached_analysis
 from flaca.regions import EXCLUSION_NAMES, region_stats
 from flaca.sessions import SessionExpired
 from flaca.shape import shape_descriptors
@@ -94,6 +94,60 @@ def create_analysis(req: AnalysisReq):
         sess = start_analysis(up, params)
     except (ParamError, ImageLoadError, ValueError) as e:
         raise UploadProblem(str(e))
+    return {"id": sess.id, "url": f"/color/results/{sess.id}"}
+
+
+class ReproduceReq(BaseModel):
+    upload_id: str
+    reproduce: dict                 # the "reproduce" block of a JSON export (or the whole export)
+    settings_only: bool = False     # only the parameters: keep this upload's outline, no edits
+
+
+@router.post("/api/v1/analyses/reproduce")
+def reproduce_analysis(req: ReproduceReq):
+    """Repeats an earlier analysis from its JSON export: same outline, parameters and edits.
+
+    The image must be the same file (same SHA-256); with settings_only, only the
+    parameters are used, for another image.
+    """
+    import base64
+    import binascii
+    import cv2
+    from routers.uploads import restore_outline
+    up = get_upload(req.upload_id)
+    block = req.reproduce.get("reproduce") if isinstance(req.reproduce.get("reproduce"), dict) else req.reproduce
+    if not isinstance(block, dict) or not isinstance(block.get("params"), dict):
+        raise UploadProblem("This file does not contain FLACA analysis settings (a 'reproduce' block).")
+    try:
+        params = ColorParams.from_dict(block["params"])
+    except ParamError as e:
+        raise UploadProblem(str(e))
+    if not req.settings_only:
+        if block.get("image_sha256") and block["image_sha256"] != up["digest"]:
+            raise UploadProblem("This file belongs to another image: its fingerprint (SHA-256) does not match. "
+                                "Open the same image file, or use only the settings.", 409)
+        outline = block.get("outline") or {}
+        mask = None
+        if outline.get("mask_png"):
+            try:
+                mask = cv2.imdecode(np.frombuffer(base64.b64decode(outline["mask_png"]), np.uint8),
+                                    cv2.IMREAD_GRAYSCALE)
+            except (binascii.Error, ValueError):
+                mask = None
+            if mask is None:
+                raise UploadProblem("The saved outline in this file is damaged.")
+            mask = mask > 127
+        with up.lock, cpu_slot():
+            restore_outline(up, outline, mask)
+    try:
+        sess = start_analysis(up, params)
+    except (ImageLoadError, ValueError) as e:
+        raise UploadProblem(str(e))
+    if not req.settings_only and block.get("edits"):
+        try:
+            sess["edits"] = clean_edits(block["edits"], sess["analysis"].result.k)
+        except (EditError, TypeError, ValueError):
+            raise UploadProblem("The renamed and merged colors in this file do not fit this analysis.")
     return {"id": sess.id, "url": f"/color/results/{sess.id}"}
 
 
@@ -291,6 +345,15 @@ def _download(content, media_type, filename):
     return Response(content, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+def outline_mask_png(sess, an):
+    """The exact measured area as a PNG, for outlines that a few numbers cannot rebuild (else None)."""
+    mode = (sess.get("outline") or {}).get("mode")
+    if mode not in ("auto", "mask"):
+        return None
+    from flaca.io import encode_png
+    return encode_png(((an.labels != NOT_ANALYZED) * 255).astype(np.uint8))
+
+
 @router.get("/api/v1/analyses/{aid}/export.{fmt}")
 def api_export(aid: str, fmt: str):
     from flaca import report
@@ -301,13 +364,16 @@ def api_export(aid: str, fmt: str):
     stem = os.path.splitext(meta.get("filename") or "")[0][:40] or "analysis"
     stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem)
     if fmt == "json":
-        return _download(json.dumps(report.analysis_export(data, meta), indent=1, default=str).encode(),
+        with cpu_slot():
+            mask_png = outline_mask_png(sess, an)
+        return _download(json.dumps(report.analysis_export(data, meta, mask_png), indent=1, default=str).encode(),
                          "application/json", f"flaca_{stem}.json")
     if fmt == "csv":
         return _download(report.analysis_csv(data).encode("utf-8-sig"), "text/csv", f"flaca_{stem}.csv")
     with cpu_slot():
         if fmt == "zip":
-            return _download(report.masks_zip(an, data, meta), "application/zip", f"flaca_{stem}_masks.zip")
+            return _download(report.masks_zip(an, data, meta, outline_mask_png(sess, an)), "application/zip",
+                             f"flaca_{stem}_masks.zip")
         if fmt == "pdf":
             return _download(report.analysis_pdf(an, data, meta, _report_figures(an, data)), "application/pdf",
                              f"flaca_{stem}.pdf")

@@ -69,6 +69,12 @@ class ReportPDF(FPDF):
     def image_png(self, png_bytes, w, x=None):
         self.image(io.BytesIO(png_bytes), x=x if x is not None else self.l_margin, w=w)
 
+    def image_jpeg(self, rgb, w, x=None, quality=88):
+        """A photo, stored as JPEG (much smaller than the lossless default)."""
+        from .io import encode_jpeg
+        self.image(io.BytesIO(encode_jpeg(np.ascontiguousarray(rgb), quality)), x=x if x is not None else self.l_margin,
+                   w=w)
+
     def output_bytes(self):
         return bytes(self.output())
 
@@ -77,38 +83,165 @@ class ReportPDF(FPDF):
 # Annotator
 # --------------------------------------------------------------------------------------
 
-def annotator_pdf(sess, composite):
-    """The annotator's report: one page per category, then the audit trail."""
-    pdf = ReportPDF("FLACA annotator report")
-    pdf.add_page()
-    pdf.set_font("DejaVu", "B", 20)
-    pdf.set_text_color(52, 152, 219)
-    pdf.cell(0, 15, "FLACA Absolute Reproductivity Report", new_x="LMARGIN", new_y="NEXT", align="C")
-    pdf.set_text_color(0)
-    pdf.ln(10)
-    adj = sess["raw_adj"]
-    for name, data in sess["layers"].items():
+ADJ_LABELS = {"bri": "brightness", "con": "contrast", "sat": "saturation", "hue": "hue shift", "gam": "gamma",
+              "sha": "sharpness", "blu": "blur", "tem": "temperature", "tin": "tint", "den": "denoise"}
+
+
+def _adjustments_text(adjs):
+    from .annotate import ADJ_DEFAULTS
+    changed = [f"{ADJ_LABELS.get(k, k)} {v:g}" for k, v in (adjs or {}).items()
+               if k in ADJ_DEFAULTS and float(v) != ADJ_DEFAULTS[k]]
+    return ", ".join(changed) if changed else "none (the photo as uploaded)"
+
+
+def _chip(pdf, rgb, w=4, h=3.5):
+    x, y = pdf.get_x(), pdf.get_y()
+    pdf.set_fill_color(*[int(v) for v in rgb])
+    pdf.set_draw_color(150)
+    pdf.rect(x + 1, y + 1, w, h, style="FD")
+    pdf.set_draw_color(0)
+
+
+def _hex_rgb(h):
+    h = h.lstrip("#")
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def _ensure_space(pdf, mm):
+    if pdf.get_y() + mm > pdf.page_break_trigger:
         pdf.add_page()
-        pdf.heading(f"Category: {name}")
-        comp = composite(data)
+
+
+def annotator_pdf(sess, composite):
+    """The annotator's report, in the same style as the color analysis report.
+
+    Page 1: the photo, the adjusted photo with the object, every category with its shares.
+    Then one section per category (its pixels and its selections), the suggested colors, and
+    how the selections were made.
+    """
+    from . import __version__, git_hash
+    orig, adj = sess["raw_orig"], sess["raw_adj"]
+    obj = sess.get("object_mask")
+    h, w = orig.shape[:2]
+    layers = sess["layers"]
+
+    def shares(mask):
+        img = float(mask.mean() * 100) if mask is not None else 0.0
+        o = float((mask & obj).sum() / obj.sum() * 100) if mask is not None and obj is not None and obj.any() else None
+        return img, o
+
+    pdf = ReportPDF("FLACA color marking")
+    pdf.add_page()
+    pdf.heading("FLACA color marking", 18, (15, 118, 110))
+    pdf.line_text(f"{sess.get('filename') or 'image'}  ·  {_now()}  ·  FLACA {__version__} ({git_hash()})", size=8,
+                  color=110)
+    pdf.ln(2)
+    w_img = 88
+    y0 = pdf.get_y()
+    pdf.image_jpeg(orig, w=w_img)
+    y1 = pdf.get_y()
+    pdf.set_y(y0)
+    pdf.image_jpeg(_overlay_outline(adj, obj) if obj is not None else adj, w=w_img, x=pdf.l_margin + w_img + 4)
+    pdf.set_y(max(y1, pdf.get_y()) + 1)
+    pdf.set_font("DejaVu", "", 7)
+    pdf.set_text_color(110)
+    caption = f"Left: the photo ({w} x {h} px working copy). Right: with the adjustments, which the marking used"
+    caption += (f"; outlined: the object FLACA found ({obj.mean() * 100:.1f} % of the image)." if obj is not None
+                else ". No separate object was found: shares refer to the whole image.")
+    pdf.multi_cell(0, 3.5, caption, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0)
+    pdf.ln(2)
+
+    pdf.line_text("Summary", size=11, bold=True)
+    n_sel = sum(len(L["subs"]) for L in layers.values())
+    pdf.para(f"{len(layers)} categor{'y' if len(layers) == 1 else 'ies'} with {n_sel} saved selection"
+             f"{'' if n_sel == 1 else 's'}. Adjustments: {_adjustments_text(sess.get('adjs'))}.")
+    if layers:
+        cols = [("", 6), ("Category", 62), ("Selections counted", 34), ("% of object", 28), ("% of image", 28)]
+        pdf.set_font("DejaVu", "B", 7.5)
+        for name, cw in cols:
+            pdf.cell(cw, 5, name, border="B")
+        pdf.ln()
+        pdf.set_font("DejaVu", "", 7.5)
+        for name, L in layers.items():
+            img, o = shares(composite(L))
+            first = L["subs"][0]["hex"] if L["subs"] else "#888888"
+            _chip(pdf, _hex_rgb(first))
+            pdf.cell(6, 5.5, "")
+            active = sum(1 for s_ in L["subs"] if s_["active"])
+            for (_, cw), v in zip(cols[1:], [name[:40], f"{active} of {len(L['subs'])}",
+                                             f"{o:.2f}" if o is not None else "-", f"{img:.2f}"]):
+                pdf.cell(cw, 5.5, v)
+            pdf.ln()
+    else:
+        pdf.para("No selections were saved.")
+
+    for name, L in layers.items():
+        comp = composite(L)
+        img, o = shares(comp)
+        _ensure_space(pdf, 120)
+        pdf.ln(4)
+        pdf.line_text(f"Category: {name}", size=12, bold=True)
+        pdf.line_text((f"{o:.2f} % of the object  ·  " if o is not None else "") + f"{img:.2f} % of the image",
+                      size=8.5, color=90)
         iso = np.full_like(adj, 255)
         if comp is not None:
             iso[comp] = adj[comp]
-        pdf.image_array(iso, w=140)
-        for s in data["subs"]:
-            if not s["active"]:
-                continue
-            pdf.line_text(f"- {s['label'] or s['hex']}: {s['pct']:.2f}% Area", size=10, bold=True)
-            wts = s["params"]["weights"]
-            pdf.line_text(f"  Weights(L:{wts[0]}, a:{wts[1]}, b:{wts[2]}) | Thr: {s['thr']}", size=8, color=120, h=5)
-    pdf.add_page()
-    pdf.heading("Data Audit Trail", size=14)
-    pdf.ln(5)
-    pdf.image_array(sess["raw_orig"], w=180)
-    pdf.ln(5)
-    pdf.image_array(adj, w=180)
-    for k, v in sess["adjs"].items():
-        pdf.line_text(f"  {k}: {v}", size=9)
+        pdf.image_jpeg(iso, w=120)
+        pdf.set_font("DejaVu", "", 6.5)
+        pdf.set_text_color(110)
+        pdf.cell(0, 4, "Only the pixels of the counted selections, on white.", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_text_color(0)
+        cols = [("", 6), ("Selection", 40), ("Color", 18), ("Tolerance", 16), ("Weights L* a* b*", 28),
+                ("% of image", 18), ("% of object", 18), ("Counted", 14)]
+        pdf.set_font("DejaVu", "B", 7)
+        for nm, cw in cols:
+            pdf.cell(cw, 5, nm, border="B")
+        pdf.ln()
+        pdf.set_font("DejaVu", "", 7)
+        for s_ in L["subs"]:
+            _chip(pdf, _hex_rgb(s_["hex"]))
+            pdf.cell(6, 5.5, "")
+            wts = (s_.get("params") or {}).get("weights") or (1, 1, 1)
+            _, so = shares(s_["mask"])
+            vals = [(s_["label"] or s_["hex"])[:28], s_["hex"], f"{s_['thr']:g}",
+                    " / ".join(f"{float(v):g}" for v in wts), f"{s_['pct']:.2f}", f"{so:.2f}" if so is not None else "-",
+                    "yes" if s_["active"] else "no"]
+            for (_, cw), v in zip(cols[1:], vals):
+                pdf.cell(cw, 5.5, v)
+            pdf.ln()
+        saved_adjs = {_adjustments_text((s_.get("params") or {}).get("adjustments")) for s_ in L["subs"]
+                      if (s_.get("params") or {}).get("adjustments") is not None}
+        if saved_adjs and saved_adjs != {_adjustments_text(sess.get("adjs"))}:
+            pdf.para("Adjustments when these selections were made: " + "; ".join(sorted(saved_adjs)) + ".", size=7, h=3.6)
+
+    clusters = sess.get("clusters") or []
+    if clusters:
+        _ensure_space(pdf, 40)
+        pdf.ln(4)
+        pdf.line_text("Suggested colors", size=11, bold=True)
+        cp = sess.get("cluster_params") or {}
+        if cp:
+            pdf.para(f"k-means on the a*/b* color bins of the adjusted photo: {cp.get('k')} colors, dark limit "
+                     f"L* < {cp.get('L_thresh')}, grey limit chroma < {cp.get('C_thresh')}, detail level "
+                     f"{cp.get('ab_step')}.", size=8, h=4)
+        pdf.set_font("DejaVu", "", 7.5)
+        for c in clusters:
+            _chip(pdf, _hex_rgb(c["hex"]))
+            pdf.cell(6, 5, "")
+            pdf.cell(0, 5, f"{c.get('label', '')}  {c.get('name') or ''}  {c['hex']}  {c['percent']:.2f} %"
+                     + (f"  (Munsell ≈ {c['munsell']})" if c.get("munsell") else ""), new_x="LMARGIN", new_y="NEXT")
+
+    _ensure_space(pdf, 45)
+    pdf.ln(4)
+    pdf.line_text("How the selections were made", size=11, bold=True)
+    pdf.para("A pixel belongs to a selection when its color difference to the selection's color is at most the "
+             "tolerance: ΔE = √(wL·ΔL*² + wa·Δa*² + wb·Δb*²) in CIELab (D65), measured on the adjusted photo, "
+             "with the tolerance in steps of 0.1. A category is the union of its counted selections, so pixels in "
+             "several selections count once. Shares are pixel counts relative to the whole image and to the "
+             "object FLACA found automatically.", size=8, h=4)
+    pdf.para("To check or continue this work, keep the project file (Save project): it holds the photo and every "
+             "selection exactly.", size=8, h=4)
     return pdf.output_bytes()
 
 
@@ -177,21 +310,35 @@ def analysis_csv(data):
     return rows_csv(rows, cols)
 
 
-def reproduce_block(data, upload_meta):
-    """What re-creates the same result: the image fingerprint, the outline and the parameters."""
+REPRODUCE_HOW = ("In FLACA: open the same image, switch on Advanced and use 'Repeat an earlier analysis' "
+                 "in step 2 with the JSON export. By hand: upload the same image (same SHA-256), use the same "
+                 "outline, enter these parameters (random_seed is fixed) and apply the same merges and names.")
+
+
+def reproduce_block(data, upload_meta, outline_mask_png=None):
+    """What re-creates the same result: the image fingerprint, the outline, the parameters and the edits.
+
+    outline_mask_png: the exact measured area (PNG, 255 = measured) for outlines that cannot be
+    rebuilt from a few numbers (automatic and smart detection); the JSON export includes it.
+    """
     o = data.get("outline") or {}
+    outline = {"mode": o.get("mode"), "polygons": o.get("polygons") if o.get("mode") == "polygons" else None,
+               "detection": (o.get("detection") or {}).get("method")}
+    if o.get("mode") == "auto":
+        outline["multi"] = bool(o.get("multi"))
+    if outline_mask_png is not None:
+        import base64
+        outline["mask_png"] = base64.b64encode(outline_mask_png).decode()
     return {
         "image_sha256": upload_meta.get("digest"),
-        "outline": {"mode": o.get("mode"), "polygons": o.get("polygons") if o.get("mode") == "polygons" else None,
-                    "detection": (o.get("detection") or {}).get("method")},
+        "outline": outline,
         "params": data["params"],
         "edits": data.get("edits"),
-        "how": "Upload the same image, set the same outline (or let the same detection run), enter these "
-               "parameters (random_seed is fixed) and apply the same merges/renames.",
+        "how": REPRODUCE_HOW,
     }
 
 
-def analysis_export(data, upload_meta):
+def analysis_export(data, upload_meta, outline_mask_png=None):
     """The full JSON export (reproducible: parameters, outline, image fingerprint, results)."""
     from . import __version__, git_hash
     return {
@@ -209,7 +356,7 @@ def analysis_export(data, upload_meta):
             "original_clusters": data["original_clusters"], "edits": data.get("edits"),
             "shape": data.get("shape"), "texture": data.get("texture"),
         },
-        "reproduce": reproduce_block(data, upload_meta),
+        "reproduce": reproduce_block(data, upload_meta, outline_mask_png),
     }
 
 
@@ -219,7 +366,7 @@ def label_map_full(an, remap):
     return remap_labels(an.labels, remap)
 
 
-def masks_zip(an, data, upload_meta):
+def masks_zip(an, data, upload_meta, outline_mask_png=None):
     """ZIP: full-resolution label map, one mask PNG per color, palette, parameters, table."""
     import json as _json
     import re
@@ -235,7 +382,8 @@ def masks_zip(an, data, upload_meta):
         z.writestr("palette.json", _json.dumps([{k: g[k] for k in ("index", "label", "name", "munsell", "hex", "rgb", "lab",
                                                                      "count", "percent")} for g in data["clusters"]],
                                                indent=1))
-        z.writestr("analysis.json", _json.dumps(analysis_export(data, upload_meta), indent=1, default=str))
+        z.writestr("analysis.json", _json.dumps(analysis_export(data, upload_meta, outline_mask_png), indent=1,
+                                                default=str))
         z.writestr("colors.csv", analysis_csv(data))
         z.writestr("README.txt", "label_map.png: one byte per pixel, the value is the color group index "
                                  "(see palette.json); 255 = not measured, 251-254 = left out on request.\n"
@@ -259,6 +407,16 @@ def _cluster_map(rgb, labels, groups):
     excluded = (labels >= 250) & (labels < 255)
     out[excluded] = (rgb[excluded] * 0.5).astype(np.uint8)
     return out
+
+
+def _compact_json(obj, indent=0):
+    """JSON with objects indented and lists on one line (shorter to print; still valid JSON)."""
+    import json as _json
+    if isinstance(obj, dict) and obj:
+        pad = " " * (indent + 1)
+        body = ",\n".join(f"{pad}{_json.dumps(k)}: {_compact_json(v, indent + 1)}" for k, v in obj.items())
+        return "{\n" + body + "\n" + " " * indent + "}"
+    return _json.dumps(obj, default=str)
 
 
 def analysis_pdf(an, data, upload_meta, figures):
@@ -285,7 +443,8 @@ def analysis_pdf(an, data, upload_meta, figures):
     pdf.set_text_color(110)
     o = data.get("outline") or {}
     outline_txt = {"alpha": "transparent background of the upload", "auto": "detected automatically",
-                   "polygons": "drawn by hand", "none": "whole image"}.get(o.get("mode"), "-")
+                   "polygons": "drawn by hand", "mask": "taken from an earlier analysis",
+                   "none": "whole image"}.get(o.get("mode"), "-")
     pdf.cell(0, 4, f"Left: input image. Right: measured area ({outline_txt}).", new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(0)
     pdf.ln(2)
@@ -391,6 +550,9 @@ def analysis_pdf(an, data, upload_meta, figures):
              "result is the same.", size=8)
     pdf.set_font("Courier", "", 6.5)
     # JSON escapes everything non-ASCII, so the core Courier font can print it; long lines wrap
-    text = _json.dumps(reproduce_block(data, upload_meta), indent=1, default=str)
+    block = reproduce_block(data, upload_meta)
+    if (data.get("outline") or {}).get("mode") in ("auto", "mask"):
+        block["outline"]["mask_png"] = "(the exact outline: see the JSON export)"
+    text = _compact_json(block)
     pdf.multi_cell(0, 3, text, new_x="LMARGIN", new_y="NEXT")
     return pdf.output_bytes()

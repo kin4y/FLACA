@@ -292,6 +292,17 @@ def test_annotator_end_to_end(live_server, page):
     href = page.get_attribute("#report-pdf", "href")
     assert page.request.get(f"{live_server}{href}").body()[:4] == b"%PDF"
     page.click("#report-cancel")
+
+    # save the project and open it again: categories, color and tolerance come back
+    with page.expect_download() as dl:
+        page.click("#btn-save-project")
+    path = dl.value.path()
+    old_sid = page.evaluate(f"{A}.S.sid")
+    page.locator("#tol").fill("3")
+    page.set_input_files("#project-input", path)
+    page.wait_for_function(f"{A}.S.sid !== '{old_sid}' && {A}.S.order.length === 2", timeout=20000)
+    assert page.input_value("#hex") == "#c8c8c4" and page.input_value("#tol") == "20"
+    page.wait_for_function(f"{A}.S.loaded.dist && {A}.S.loaded.dist.includes('#c8c8c4')", timeout=10000)
     assert not page.errors, page.errors
 
 
@@ -367,3 +378,21 @@ def test_layout_and_contrast(live_server, browser):
                         problems.append(f"{where}: contrast {bad['ratio']} < {bad['need']} for '{bad['text']}' ({bad['where']})")
                 ctx.close()
     assert not problems, "\n".join(problems)
+
+
+def test_repeat_an_earlier_analysis(live_server, page, tmp_path):
+    open_results(page, live_server, k=4)
+    first = results_clusters(page)
+    aid = page.url.rsplit("/", 1)[1]
+    export = tmp_path / "flaca_export.json"
+    export.write_bytes(page.request.get(f"{live_server}/api/v1/analyses/{aid}/export.json").body())
+    page.evaluate("localStorage.setItem('flaca-advanced', '1')")
+    upload_and_check(page, live_server, "sherd_photo.jpg")
+    assert page.locator("#btn-repeat").is_visible()
+    page.set_input_files("#repeat-file", str(export))
+    page.wait_for_url("**/color/results/**", timeout=20000)
+    page.wait_for_function("window.flacaResults !== undefined", timeout=15000)
+    assert page.url.rsplit("/", 1)[1] != aid
+    assert results_clusters(page) == first
+    assert "earlier analysis" in page.inner_text("#area-list")
+    assert not page.errors, page.errors

@@ -1,6 +1,6 @@
 # TODO (v2 redesign)
 
-Phases 0–4 are done and committed. What is left:
+Phases 0–5 are done and committed. What is left:
 
 ## Phase 4: UI redesign (done)
 - [x] Home links and old URLs: `/annotator`, `/mesh_upload` and `/view_mesh/...` redirect to the new pages
@@ -21,11 +21,16 @@ Phases 0–4 are done and committed. What is left:
       and modes at 1280 and 768 px (`tests/test_browser.py::test_layout_and_contrast`), visible skip link,
       keyboard merge (M, then Enter), focus kept on re-render, arrow-key panning in the canvas tools.
 
-## Phase 5: reports and reproducibility
-- [ ] Rebuild the annotator PDF in the shared report style.
-- [ ] Annotator project export as version 4.0; import must read both 3.0 and 4.0.
-- [ ] A test that the "Reproduce" JSON of a color analysis re-creates the same result.
-      The color-analysis PDF, CSV, JSON and ZIP exports are already implemented.
+## Phase 5: reports and reproducibility (done)
+- [x] Annotator PDF rebuilt in the shared report style (summary table, one section per category with its
+      selections, suggested colors, how the selections were made; photos stored as JPEG).
+- [x] Annotator projects are saved as format 4.0 (lossless photo, every mask, the object, adjustments, last
+      tool settings); import reads 4.0 and 3.0 (`tests/data/annotator_project_v3.json` was saved by the
+      pre-v2 code).
+- [x] `tests/test_reproduce.py`: the JSON export's "reproduce" block re-creates the same result for every
+      kind of outline. Needed two fixes: GrabCut is now seeded (the same photo gave outlines differing by up
+      to 618 px), and the JSON carries the exact outline mask for automatic and smart outlines. New:
+      `POST /api/v1/analyses/reproduce` and "Repeat an earlier analysis" in step 2 (Advanced).
 
 ## Phase 6: hosting, cleanup, documentation
 - [ ] Dockerfile (aarch64):

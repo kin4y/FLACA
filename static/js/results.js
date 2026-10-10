@@ -286,7 +286,7 @@ export async function initResults({ analysisUrl }) {
   const o = data.outline || {};
   kv('Outline', data.mesh ? 'the texture pixels the model uses' : { alpha: 'transparent background',
     auto: o.detection && o.detection.method === 'smart' ? 'smart selection' : 'detected automatically',
-    polygons: 'drawn by hand', none: 'whole image' }[o.mode] || '—');
+    polygons: 'drawn by hand', mask: 'from an earlier analysis', none: 'whole image' }[o.mode] || '—');
   kv(data.mesh ? 'Texture' : 'Image', `${data.image.width} × ${data.image.height} px`);
   if (Object.keys(data.excluded).length) $('#excluded-legend').hidden = false;
   if (data.scale) $('#area-unit').textContent = 'areas from your scale';

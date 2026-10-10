@@ -262,8 +262,9 @@ def test_annotator_flow(client, small_photo_png):
     assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
 
     proj = client.get(f"/annotator/export_project?sid={sid}").json()
-    assert proj["layers"]["Body"]["subs"][1]["label"] == "Rim"
-    assert len(proj["clusters"]) == 3
+    assert proj["format"] == "flaca-annotator-project" and proj["version"] == 4.0
+    assert proj["categories"][0]["name"] == "Body" and proj["categories"][0]["selections"][1]["label"] == "Rim"
+    assert len(proj["suggestions"]["colors"]) == 3
 
     imp = _post(client, "/annotator/import_project", proj)
     assert imp["sid"] != sid

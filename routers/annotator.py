@@ -215,21 +215,25 @@ def find_object(arr):
     return det.full_mask((arr.shape[1], arr.shape[0]), rgb=arr), det
 
 
-def new_session(arr, layers=None, adjs=None, clusters=None, filename="", object_mask=None, detection=None):
-    if object_mask is None and detection is None:
+def new_session(arr, layers=None, adjs=None, clusters=None, filename="", detect=True, object_mask=None,
+                object_message="", **extra):
+    """A new annotator session. detect=False keeps `object_mask` (e.g. from a project file) as it is."""
+    detection = None
+    if detect:
         with cpu_slot():
             object_mask, detection = find_object(arr)
     return SESSIONS.new("annotator", raw_orig=arr, raw_adj=arr, cache=AdjustCache(arr), layers=layers or {},
                         adjs=clean_adjustments(adjs), clusters=clusters or [], last_mask=None, last_hex="#3498db",
                         last_tol=10, last_weights=(1.0, 1.0, 1.0), object_mask=object_mask, detection=detection,
-                        history={"undo": [], "redo": []}, filename=filename, cluster_params=None)
+                        object_message=object_message, history={"undo": [], "redo": []}, filename=filename,
+                        cluster_params=None, **extra)
 
 
 def object_info(sess):
     obj = sess.get('object_mask')
     det = sess.get('detection')
     return {"found": obj is not None, "percent_of_image": float(obj.mean() * 100) if obj is not None else None,
-            "message": det.message if det is not None else ""}
+            "message": det.message if det is not None else sess.get('object_message', "")}
 
 
 def session_reply(sess, **extra):
@@ -348,10 +352,12 @@ def save_layer(req: SaveReq):
     if req.hex is not None:
         t_rgb = _rgb(req.hex)
         adjs = clean_adjustments(req.adjs if req.adjs is not None else sess['adjs'])
-        with sess.lock, cpu_slot():
-            _, dist = sess['cache'].distance(adjs, t_rgb, req.wl, req.wa, req.wb)
-            mask = select(dist, req.thr)
         hexval, tol, weights = req.hex.lower(), req.thr, (req.wl, req.wa, req.wb)
+        with sess.lock, cpu_slot():
+            rgb, dist = sess['cache'].distance(adjs, t_rgb, req.wl, req.wa, req.wb)
+            mask = select(dist, req.thr)
+            # what was saved is what the page shows: it is the session's current state too
+            sess.update(adjs=adjs, raw_adj=rgb, last_hex=hexval, last_tol=tol, last_weights=weights)
         params = {"weights": weights, "adjustments": adjs}
     else:
         mask = sess['last_mask']
@@ -517,33 +523,130 @@ def report(sid: str = ""):
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": "attachment;filename=report.pdf"})
 
 
+PROJECT_FORMAT = "flaca-annotator-project"
+PROJECT_VERSION = 4.0
+
+
+def _png_b64(arr):
+    return base64.b64encode(encode_png(np.ascontiguousarray(arr))).decode()
+
+
+def _mask_b64(mask):
+    return _png_b64(mask.astype(np.uint8) * 255)
+
+
+def _decode_png(b64, flags):
+    arr = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), flags)
+    if arr is None:
+        raise ValueError("not a PNG")
+    return arr
+
+
+def _decode_mask(b64, shape):
+    m = _decode_png(b64, cv2.IMREAD_GRAYSCALE)
+    if m.shape != shape:
+        raise ValueError("mask size")
+    return m > 127
+
+
 @api.get("/export_project")
 def export_project(sid: str = ""):
+    """The whole project (format 4.0): the photo (lossless), every selection's mask and settings,
+    the object, the adjustments and the last tool settings."""
+    from flaca import __version__, git_hash
+    from flaca.report import _now
     sess = get_session(sid)
-    layers_export = {}
-    for name, data in sess['layers'].items():
-        layers_export[name] = {"subs": [dict(sub_meta(s), mask_png=to_b64_png((s['mask'] * 255).astype(np.uint8)))
-                                        for s in data['subs']]}
-    return {"version": 3.0, "image_jpg": to_b64_jpg(sess['raw_orig']), "layers": layers_export,
-            "adjs": sess['adjs'], "clusters": sess['clusters']}
+    with sess.lock:
+        h, w = sess['raw_orig'].shape[:2]
+        categories = []
+        for name, layer in sess['layers'].items():
+            selections = []
+            for s in layer['subs']:
+                p = s.get('params') or {}
+                wl, wa, wb = (p.get('weights') or (1.0, 1.0, 1.0))[:3]
+                selections.append({"label": s['label'], "hex": s['hex'], "tolerance": s['thr'],
+                                   "weights": {"L": wl, "a": wa, "b": wb}, "adjustments": p.get('adjustments'),
+                                   "active": s['active'], "percent_of_image": s['pct'],
+                                   "percent_of_object": object_pct(sess, s['mask']), "mask_png": _mask_b64(s['mask'])})
+            categories.append({"name": name, "selections": selections})
+        obj = sess.get('object_mask')
+        info = object_info(sess)
+        lw = sess['last_weights']
+        return {
+            "format": PROJECT_FORMAT, "version": PROJECT_VERSION,
+            "flaca": {"version": __version__, "git": git_hash(), "saved": _now()},
+            "image": {"filename": sess.get('filename', ''), "width": w, "height": h, "png": _png_b64(sess['raw_orig'])},
+            "object": {"found": obj is not None, "message": info["message"],
+                       "mask_png": _mask_b64(obj) if obj is not None else None},
+            "adjustments": sess['adjs'],
+            "tool": {"hex": sess['last_hex'], "tolerance": sess['last_tol'],
+                     "weights": {"L": lw[0], "a": lw[1], "b": lw[2]}},
+            "categories": categories,
+            "suggestions": {"params": sess.get('cluster_params'), "colors": sess['clusters']},
+        }
+
+
+def _import_v4(data):
+    img = data['image']
+    arr = np.asarray(open_image(base64.b64decode(img['png']), exif_rotate=False).convert('RGB')).copy()
+    shape = arr.shape[:2]
+    layers = {}
+    for cat in data.get('categories') or []:
+        subs = []
+        for s in cat['selections']:
+            mask = _decode_mask(s['mask_png'], shape)
+            wts = s.get('weights') or {}
+            params = {"weights": (float(wts.get('L', 1.0)), float(wts.get('a', 1.0)), float(wts.get('b', 1.0)))}
+            if s.get('adjustments') is not None:
+                params["adjustments"] = clean_adjustments(s['adjustments'])
+            subs.append({"mask": mask, "hex": str(s['hex']), "pct": float(mask.mean() * 100),
+                         "thr": float(s['tolerance']), "active": bool(s.get('active', True)),
+                         "label": str(s.get('label', ''))[:60], "params": params})
+        layers[str(cat['name'])[:60]] = {"subs": subs}
+    obj = data.get('object') or {}
+    obj_mask = _decode_mask(obj['mask_png'], shape) if obj.get('found') and obj.get('mask_png') else None
+    sugg = data.get('suggestions') or {}
+    sess = new_session(arr, layers, data.get('adjustments'), sugg.get('colors') or [],
+                       filename=str(img.get('filename') or '')[:120], detect=False, object_mask=obj_mask,
+                       object_message=str(obj.get('message') or ''))
+    sess['cluster_params'] = sugg.get('params')
+    tool = data.get('tool') or {}
+    if tool.get('hex'):
+        wts = tool.get('weights') or {}
+        sess.update(last_hex=str(tool['hex']), last_tol=float(tool.get('tolerance', 10)),
+                    last_weights=(float(wts.get('L', 1.0)), float(wts.get('a', 1.0)), float(wts.get('b', 1.0))))
+    return sess
+
+
+def _import_v3(data):
+    """Projects saved before FLACA 2.0 (format 3.0: JPEG photo, layers by name)."""
+    arr = np.asarray(open_image(base64.b64decode(data['image_jpg'])).convert('RGB')).copy()
+    layers = {}
+    for name, l_data in data.get('layers', {}).items():
+        subs = []
+        for s in l_data['subs']:
+            subs.append({"mask": _decode_mask(s['mask_png'], arr.shape[:2]), "hex": s['hex'], "pct": s['pct'],
+                         "thr": s['thr'], "active": s.get('active', True), "label": s.get('label', ''),
+                         "params": s['params']})
+        layers[name] = {"subs": subs}
+    return new_session(arr, layers, data.get('adjs', {}), data.get('clusters', []))
 
 
 @api.post("/import_project")
 def import_project(data: dict):
+    """Opens a saved project: format 4.0, or 3.0 from FLACA before 2.0."""
     try:
-        arr = np.asarray(open_image(base64.b64decode(data['image_jpg'])).convert('RGB')).copy()
-        layers = {}
-        for name, l_data in data.get('layers', {}).items():
-            subs = []
-            for s in l_data['subs']:
-                mask_arr = cv2.imdecode(np.frombuffer(base64.b64decode(s['mask_png']), np.uint8), cv2.IMREAD_GRAYSCALE)
-                if mask_arr is None or mask_arr.shape != arr.shape[:2]:
-                    raise ValueError("mask size")
-                subs.append({"mask": mask_arr > 127, "hex": s['hex'], "pct": s['pct'], "thr": s['thr'],
-                             "active": s.get('active', True), "label": s.get('label', ''), "params": s['params']})
-            layers[name] = {"subs": subs}
-    except (KeyError, TypeError, ValueError, ImageLoadError, binascii.Error):
+        version = float(data.get('version', 0))
+    except (TypeError, ValueError):
+        version = 0
+    if version >= 5:
+        raise AnnotatorError("This project was saved by a newer version of FLACA. Please update FLACA to open it.")
+    try:
+        sess = _import_v4(data) if data.get('format') == PROJECT_FORMAT or version >= 4 else _import_v3(data)
+    except (KeyError, TypeError, ValueError, ImageLoadError, binascii.Error, cv2.error):
         raise AnnotatorError("This file is not a valid FLACA project.")
-    sess = new_session(arr, layers, data.get('adjs', {}), data.get('clusters', []))
+    lw = sess['last_weights']
     return session_reply(sess, layers=ui_layers(sess), order=list(sess['layers']), clusters=sess["clusters"],
-                         adjs=sess['adjs'], history={"undo": 0, "redo": 0})
+                         adjs=sess['adjs'], history={"undo": 0, "redo": 0},
+                         state={"hex": sess['last_hex'], "tolerance": sess['last_tol'], "wl": lw[0], "wa": lw[1],
+                                "wb": lw[2]} if version >= 4 else None)

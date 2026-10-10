@@ -26,6 +26,7 @@ DETECT_MP = 0.6     # GrabCut resolution (accuracy is flat between 0.25 and 1 MP
 BORDER_FRAC = 0.05
 INSET_FRAC = 0.03
 MIN_OTHER_FRAC = 0.02
+GRABCUT_SEED = 20250
 
 
 @dataclass
@@ -222,6 +223,9 @@ def detect_object(rgb, alpha=None, multi=False, max_mp=DETECT_MP, iterations=4):
                          background_lab=[round(float(v), 2) for v in bg])
     bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
     try:
+        # GrabCut seeds its color models with k-means on OpenCV's random generator (one per thread,
+        # advanced by every earlier call): a fixed seed makes the same photo give the same outline
+        cv2.setRNGSeed(GRABCUT_SEED)
         cv2.grabCut(small, gc, None, bgd, fgd, iterations, cv2.GC_INIT_WITH_MASK)
         mask = (gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)
     except cv2.error:  # e.g. one class has too few pixels for its color model

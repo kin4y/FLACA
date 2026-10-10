@@ -1,9 +1,14 @@
 """The annotator's v2 API (/api/v1/annotator/...) and its pre-v2 aliases (/annotator/...)."""
+import base64
 import io
+import json
+import os
 
 import numpy as np
 import pytest
 from PIL import Image
+
+from conftest import DATA_DIR
 
 API = "/api/v1/annotator"
 ADJS = {"bri": 1.0, "con": 1.0, "sat": 1.0, "hue": 0, "gam": 1.0, "sha": 1.0, "blu": 0, "tem": 0, "tin": 0, "den": 0}
@@ -122,3 +127,65 @@ def test_errors_are_friendly(client, sid):
     assert empty.status_code == 400
     img = client.post(f"{API}/upload", files={"file": ("x.png", b"no image", "image/png")})
     assert img.status_code == 400 and img.json()["error"] == "bad_image"
+
+
+# ---------------------------------------------------------------- project files
+
+def _masks(client, sid):
+    """Every selection mask of a session, via a fresh export."""
+    proj = client.get(f"{API}/export_project?sid={sid}").json()
+    return {(c["name"], i): _img(base64.b64decode(sel["mask_png"])) for c in proj["categories"]
+            for i, sel in enumerate(c["selections"])}, proj
+
+
+def test_project_4_round_trip_is_exact(client, sid):
+    base = {"sid": sid, "wl": 1, "wa": 1.5, "wb": 0.8, "adjs": dict(ADJS, bri=1.2)}
+    _ok(client.post(f"{API}/save", json={**base, "name": "Body", "hex": "#a0623e", "thr": 12}))
+    _ok(client.post(f"{API}/save", json={**base, "name": "Body", "hex": "#8e4630", "thr": 7.5}))
+    _ok(client.post(f"{API}/save", json={**base, "name": "Spots", "hex": "#d6c4a0", "thr": 10}))
+    _ok(client.post(f"{API}/toggle_sublayer", json={"sid": sid, "category": "Body", "index": 1}))
+    _ok(client.post(f"{API}/cluster", json={"sid": sid, "k": 3, "l": 10, "c": 6, "ab": 1}))
+    masks, proj = _masks(client, sid)
+    assert proj["image"]["width"] == 240 and proj["image"]["filename"] == "photo.png"
+    assert proj["adjustments"]["bri"] == 1.2 and proj["tool"]["hex"] == "#d6c4a0"
+    sel = proj["categories"][0]["selections"][1]
+    assert sel["tolerance"] == 7.5 and sel["weights"] == {"L": 1, "a": 1.5, "b": 0.8} and sel["active"] is False
+    assert sel["adjustments"]["bri"] == 1.2 and proj["object"]["found"]
+    original = _img(base64.b64decode(proj["image"]["png"]))
+
+    imp = _ok(client.post(f"{API}/import_project", json=json.loads(json.dumps(proj))))
+    assert imp["order"] == ["Body", "Spots"] and imp["adjs"]["bri"] == 1.2
+    assert imp["state"] == {"hex": "#d6c4a0", "tolerance": 10, "wl": 1, "wa": 1.5, "wb": 0.8}
+    assert [c["hex"] for c in imp["clusters"]] == [c["hex"] for c in proj["suggestions"]["colors"]]
+    masks2, proj2 = _masks(client, imp["sid"])
+    assert masks2.keys() == masks.keys() and all(np.array_equal(masks[k], masks2[k]) for k in masks)
+    assert np.array_equal(_img(base64.b64decode(proj2["image"]["png"])), original)  # lossless
+    # the object comes from the file (not detected again), so the shares stay exactly the same
+    for c1, c2 in zip(proj["categories"], proj2["categories"]):
+        for a, b in zip(c1["selections"], c2["selections"]):
+            assert a["percent_of_object"] == b["percent_of_object"] and a["percent_of_image"] == b["percent_of_image"]
+
+
+def test_project_3_from_before_v2_still_opens(client):
+    """tests/data/annotator_project_v3.json was saved by the pre-v2 annotator."""
+    with open(os.path.join(DATA_DIR, "annotator_project_v3.json")) as f:
+        proj = json.load(f)
+    assert proj["version"] == 3.0
+    imp = _ok(client.post("/annotator/import_project", json=proj))
+    assert imp["order"] == ["Body", "Spots"]
+    body = imp["layers"]["Body"]["subs"]
+    assert [s["label"] for s in body] == ["Clay", "Selection 2"] and body[1]["active"] is False
+    for name, layer in proj["layers"].items():
+        for old, new in zip(layer["subs"], imp["layers"][name]["subs"]):
+            assert abs(old["pct"] - new["pct"]) < 1e-9 and old["hex"] == new["hex"] and old["thr"] == new["thr"]
+    assert imp["state"] is None and len(imp["clusters"]) == 3
+    # and it is saved again as 4.0
+    masks, proj4 = _masks(client, imp["sid"])
+    assert proj4["version"] == 4.0 and len(masks) == 3
+
+
+def test_bad_or_newer_projects(client):
+    r = client.post(f"{API}/import_project", json={"hello": "world"})
+    assert r.status_code == 400 and "not a valid FLACA project" in r.json()["message"]
+    r = client.post(f"{API}/import_project", json={"format": "flaca-annotator-project", "version": 5.0})
+    assert r.status_code == 400 and "newer version" in r.json()["message"]
