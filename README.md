@@ -58,3 +58,69 @@ For pictures which despict objects which are orthogonal to the camera, but not a
 4. Hand out links like `https://<user>-<space>.hf.space/?token=alice-7f3k2`. The token is remembered in a cookie for 90 days. Remove a token from the secret to revoke access.
 
 Optional variables: `FLACA_ENABLE_MESH` (`0` by default in Docker), `FLACA_MAX_AGE_MIN` (cleanup age for uploads and results, default 60), `FLACA_MAX_SESSIONS` (default 20). Without `FLACA_TOKENS` the app is open to everyone, which is also the default for local use.
+
+# Development and testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest                 # golden tests + smoke tests for every route
+python bench.py        # times a 12 MP photo through the analysis, stage by stage
+```
+
+## Golden tests
+
+`tests/golden/golden.json` holds the cluster percentages and RGB centers that the
+engine produced **before** the v2 redesign (frozen copy: `tests/legacy_engine.py`),
+for 6 images in `tests/data/` and 6 parameter sets (36 cases). Regenerate with
+`python tests/make_golden.py`. Acceptance rule: for the same parameters, after
+matching clusters by Hungarian assignment on center distance, every cluster
+percentage stays within ±0.5 percentage points and every center within ΔE₀₀ < 2.
+
+## Benchmark
+
+12 MP photo (4000×3000, procedural, `bench.py`), default web settings (k=5),
+measured on an Apple M1 (8 cores, 16 GB):
+
+| Stage | before v2 | v2 |
+|---|---:|---:|
+| load | 196 ms | |
+| Lab conversion | 1283 ms | |
+| bins | 11843 ms | |
+| k-means | 87 ms | |
+| render (plots, masks) | 3718 ms | |
+| **total** | **17.1 s** | |
+| upload → results page (HTTP) | 17.8 s | |
+| peak memory, 12 MP | 2.4 GB | |
+| peak memory, 24 MP | 3.3 GB (37.1 s) | |
+
+## Working-resolution study
+
+Does analyzing a downscaled copy give the same clusters? `tests/resolution_study.py`
+runs the pre-v2 engine on 12 MP photos at full resolution and on area-downscaled
+copies (premultiplied alpha), then reports the largest difference after matching
+clusters (percentage points / ΔE₀₀ of the centers):
+
+| Image (12 MP) | Parameters | 1 MP | 2 MP | 4 MP |
+|---|---|---|---|---|
+| sherd on grey card (whole image) | web_default k=5 | 1.49 pp / 0.97 | 1.37 pp / 0.97 | 0.45 pp / 0.97 |
+| sherd on grey card (whole image) | engine_default k=4 | 0.07 pp / 0.68 | 0.07 pp / 0.68 | 0.09 pp / 0.54 |
+| sherd on grey card (whole image) | k=8, L+a+b | 0.54 pp / 0.69 | 0.22 pp / 0.69 | 0.18 pp / 0.69 |
+| sherd cut out, transparent background | web_default k=5 | 1.57 pp / 1.55 | 0.58 pp / 1.55 | 1.55 pp / 1.55 |
+| sherd cut out, transparent background | engine_default k=4 | 3.58 pp / 0.80 | 4.62 pp / 1.06 | 0.31 pp / 0.60 |
+| sherd cut out, transparent background | k=8, L+a+b | 0.67 pp / 0.70 | 0.35 pp / 0.70 | 0.64 pp / 0.47 |
+| sherd cut out, flat red background | web_default k=5 | 3.11 pp / 2.44 | 3.14 pp / 2.45 | 3.48 pp / 2.71 |
+| sherd cut out, flat red background | engine_default k=4 | 1.97 pp / 5.82 | 1.99 pp / 5.82 | 1.95 pp / 5.82 |
+| sherd cut out, flat red background | k=8, L+a+b | 6.89 pp / 17.57 | 6.88 pp / 17.15 | 6.89 pp / 17.62 |
+| painted plaster (whole image) | web_default k=5 | 1.37 pp / 0.34 | 0.73 pp / 0.34 | 0.75 pp / 0.34 |
+| painted plaster (whole image) | engine_default k=4 | 1.80 pp / 0.34 | 2.61 pp / 0.34 | 2.50 pp / 0.34 |
+| painted plaster (whole image) | k=8, L+a+b | 9.53 pp / 7.90 | 8.38 pp / 32.89 | 8.67 pp / 31.46 |
+
+Result: downscaling before the clustering does **not** keep the percentages within
+±0.5 pp. Two effects add up: averaging changes the color histogram (on a flat
+background the fill color bleeds into the object's edge pixels, as the user manual
+warns), and k-means on the bins is sensitive to small histogram changes (it can
+settle in a different local optimum; that is also why `n_init=10` cannot be
+reduced: with `n_init="auto"` 22 of the 36 golden cases fail). v2 therefore keeps
+computing the color statistics from every pixel at full resolution, which the new
+unique-color engine makes cheap, and uses a ≤ 2 MP working resolution only for
+previews, maps, shape detection and the spatial statistics.

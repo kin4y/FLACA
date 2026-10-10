@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
 
 # Jupyter
 *.ipynb
@@ -12,14 +13,22 @@ __pycache__/
 /temp_uploads/
 /surface_percent_data/
 /debug_3d/
+/.bench_cache/
 
-# Local images and models (README screenshots stay tracked)
+# Downloaded models (smart selection)
+/models/
+sam2_b.pt
+*.onnx
+
+# Local images (README screenshots and test images stay tracked)
 *.png
 *.jpg
 *.jpeg
 *.JPEG
 !/media/*
-sam2_b.pt
+!/tests/data/*
+!/static/**/*.png
+!/static/**/*.jpg
 
 # macOS
 .DS_Store
