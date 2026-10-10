@@ -35,6 +35,19 @@ def palette(result):
              "percent": c.percent} for c in result.clusters]
 
 
+def bins_payload(bins, bin_labels, top_n_chroma=None, top_n_achro=None, default_chroma=3000, default_achro=1500):
+    """Columnar bin data for the browser charts: the most populated bins of each group."""
+    idx_chr = _top(np.flatnonzero(~bins.is_achro), bins.counts, top_n_chroma or default_chroma)
+    idx_ach = _top(np.flatnonzero(bins.is_achro), bins.counts, top_n_achro or default_achro)
+    idx = np.concatenate([idx_chr, idx_ach]).astype(np.int64)
+    return {"a": np.round(bins.a[idx], 2).tolist(), "b": np.round(bins.b[idx], 2).tolist(),
+            "L": np.round(bins.L[idx], 2).tolist(), "C": np.round(bins.C[idx], 2).tolist(),
+            "n": bins.counts[idx].tolist(), "k": bin_labels[idx].tolist(),
+            "achro": bins.is_achro[idx].astype(int).tolist(),
+            "rgb": ["#%02x%02x%02x" % tuple(c) for c in bins.rgb[idx]],
+            "shown": int(len(idx)), "total": int(bins.n)}
+
+
 def _marker_sizes(counts, point_size=12, size_mode="sqrt"):
     c = np.maximum(counts, 1).astype(np.float64)
     if size_mode == "linear":

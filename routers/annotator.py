@@ -7,14 +7,16 @@ from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from flaca.annotate import (apply_adjustments, clean_adjustments, composite, distance_map, hex_to_rgb, image_lab,
-                            render_views, sample_color, working_copy)
+import time
+
+from flaca.annotate import (AdjustCache, clean_adjustments, composite, hex_to_rgb, render_views, sample_color,
+                            working_copy)
 from flaca.color import analyze_histogram, color_histogram, rgb_hex
 from flaca.io import ImageLoadError, encode_jpeg, encode_png, open_image
 from flaca.params import ColorParams, ParamError
 from flaca.report import annotator_pdf
 from flaca.sessions import SessionExpired
-from hosting import SESSIONS
+from hosting import SESSIONS, cpu_slot
 
 router = APIRouter(prefix="/annotator")
 
@@ -65,7 +67,8 @@ HTML_TEMPLATE = """
         <h5 class="m-0" style="color: #3498db; font-weight: 800;">🏺 FLACA <span style="color: #fff; font-weight: 300;">Engine</span></h5>
         <div class="d-flex align-items-center gap-2">
             <a href="/" class="btn btn-sm btn-outline-secondary px-3 me-2">HOME</a>
-            <span id="status-msg" class="text-secondary me-3" style="font-size: 0.8rem;">Ready</span>
+            <span id="busy-spinner" class="spinner-border spinner-border-sm text-info d-none" role="status" aria-label="Working"></span>
+            <span id="status-msg" class="text-secondary me-3" style="font-size: 0.8rem;" aria-live="polite">Ready</span>
             <input type="file" id="file-input" class="d-none" accept="image/*">
             <input type="file" id="project-input" class="d-none" accept=".json">
             <button class="btn btn-sm btn-outline-light px-3" onclick="document.getElementById('file-input').click()">UPLOAD</button>
@@ -253,17 +256,33 @@ HTML_TEMPLATE = """
             }
         }
 
+        // At most one /process request in flight: while one runs, later slider moves are
+        // collected and only the latest state is sent when it returns.
+        let busy = false, again = false, lastDen = 0;
         async function updateMask() {
             if (!sid) return;
+            if (busy) { again = true; return; }
+            busy = true;
             const adjs = {}; document.querySelectorAll('.adj-slider').forEach(s => adjs[s.id.split('_')[1]] = parseFloat(s.value));
-            const params = { 
-                sid, hex: document.getElementById('color-picker').value, 
+            const params = {
+                sid, hex: document.getElementById('color-picker').value,
                 thr: document.getElementById('thr-slider').value, light: document.getElementById('light-toggle').checked,
                 wl: document.getElementById('wl-slider').value, wa: document.getElementById('wa-slider').value, wb: document.getElementById('wb-slider').value,
                 adjs: adjs
             };
-            const data = await api('/annotator/process', params); const visImg = new Image(); visImg.src = 'data:image/jpeg;base64,' + data.vis; visImg.onload = () => { originalImg = visImg; };
-            updateMini(heatCanvas, data.heat); updateMini(maskCanvas, data.mask);
+            const spin = document.getElementById('busy-spinner');
+            const t = setTimeout(() => { spin.classList.remove('d-none'); setStatus(adjs.den !== lastDen ? 'Denoising… this can take a few seconds' : 'Working…'); }, 150);
+            try {
+                const data = await api('/annotator/process', params);
+                lastDen = adjs.den;
+                const visImg = new Image(); visImg.src = 'data:image/jpeg;base64,' + data.vis; visImg.onload = () => { originalImg = visImg; };
+                updateMini(heatCanvas, data.heat); updateMini(maskCanvas, data.mask);
+                setStatus('Ready');
+            } catch (e) { /* api() already shows the message */ }
+            finally {
+                clearTimeout(t); spin.classList.add('d-none'); busy = false;
+                if (again) { again = false; updateMask(); }
+            }
         }
 
         function updateMini(canvas, b64) { const img = new Image(); img.src = 'data:image/jpeg;base64,' + b64; img.onload = () => { canvas.width = img.width; canvas.height = img.height; canvas.getContext('2d').drawImage(img, 0, 0); }; }
@@ -319,7 +338,7 @@ HTML_TEMPLATE = """
         async function exportProject() { const data = await api('/annotator/export_project?sid=' + sid); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], {type:'application/json'})); a.download = `flaca_project.json`; a.click(); }
         function downloadPDF() { window.open('/annotator/report?sid=' + sid, '_blank'); }
         function setStatus(msg) { document.getElementById('status-msg').innerText = msg; }
-        function resetAdjustments() { document.querySelectorAll('.adj-slider').forEach(s => { s.value = 1.0; s.dispatchEvent(new Event('input')); }); updateMask(); }
+        function resetAdjustments() { document.querySelectorAll('.adj-slider').forEach(s => { s.value = s.defaultValue; const v = document.getElementById(s.id.replace('s_', 'v_')); if (v) v.innerText = s.defaultValue; }); updateMask(); }
 
         document.querySelectorAll('input[type="range"]').forEach(s => { s.oninput = (e) => { const valElem = document.getElementById(e.target.id.replace('s_', 'v_').replace('-slider', '-val')); if (valElem) valElem.innerText = e.target.value; if (!e.target.id.includes('brush') && !e.target.id.includes('k-val')) updateMask(); }; });
         document.getElementById('color-picker').oninput = updateMask; document.getElementById('light-toggle').onchange = updateMask;
@@ -409,7 +428,7 @@ def ui_layers(sess):
 
 
 def new_session(arr, layers=None, adjs=None, clusters=None):
-    return SESSIONS.new("annotator", raw_orig=arr, raw_adj=arr, lab=image_lab(arr), layers=layers or {},
+    return SESSIONS.new("annotator", raw_orig=arr, raw_adj=arr, cache=AdjustCache(arr), layers=layers or {},
                         adjs=adjs or {}, clusters=clusters or [], last_mask=None, last_hex="#3498db",
                         last_tol=10, last_weights=(1.0, 1.0, 1.0))
 
@@ -419,9 +438,10 @@ async def index(): return HTML_TEMPLATE
 
 
 @router.post("/upload")
-async def upload(file: UploadFile = File(...)):
+def upload(file: UploadFile = File(...)):
     try:
-        arr = working_copy(open_image(await file.read()))
+        with cpu_slot():
+            arr = working_copy(open_image(file.file.read()))
     except ImageLoadError as e:
         return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     sess = new_session(arr)
@@ -429,25 +449,29 @@ async def upload(file: UploadFile = File(...)):
 
 
 @router.post("/process")
-async def process(req: ProcessReq):
+def process(req: ProcessReq, response: Response):
+    t0 = time.perf_counter()
     sess = get_session(req.sid)
-    adjs = clean_adjustments(req.adjs)
-    sess['adjs'] = adjs
-    sess['raw_adj'] = apply_adjustments(sess['raw_orig'], adjs)
-    sess['lab'] = image_lab(sess['raw_adj'])
     try:
         t_rgb = hex_to_rgb(req.hex)
     except ValueError as e:
         raise AnnotatorError(str(e))
-    dist = distance_map(sess['lab'], t_rgb, req.wl, req.wa, req.wb)
-    mask = dist <= req.thr
-    sess.update({"last_mask": mask, "last_hex": req.hex, "last_tol": req.thr, "last_weights": (req.wl, req.wa, req.wb)})
-    vis, heat, iso = render_views(sess['raw_adj'], dist, mask, t_rgb, req.light)
-    return {"vis": to_b64_jpg(vis), "heat": to_b64_jpg(heat), "mask": to_b64_jpg(iso)}
+    adjs = clean_adjustments(req.adjs)
+    with sess.lock, cpu_slot():
+        sess['adjs'] = adjs
+        adj, dist = sess['cache'].distance(adjs, t_rgb, req.wl, req.wa, req.wb)
+        sess['raw_adj'] = adj
+        mask = dist <= req.thr
+        sess.update({"last_mask": mask, "last_hex": req.hex, "last_tol": req.thr,
+                     "last_weights": (req.wl, req.wa, req.wb)})
+        vis, heat, iso = render_views(adj, dist, mask, t_rgb, req.light)
+        out = {"vis": to_b64_jpg(vis), "heat": to_b64_jpg(heat), "mask": to_b64_jpg(iso)}
+    response.headers["Server-Timing"] = f"process;dur={(time.perf_counter() - t0) * 1000:.1f}"
+    return out
 
 
 @router.post("/save")
-async def save_layer(req: SaveReq):
+def save_layer(req: SaveReq):
     sess = get_session(req.sid)
     mask = sess['last_mask']
     if mask is None:
@@ -469,7 +493,7 @@ def _sub(sess, req):
 
 
 @router.post("/toggle_sublayer")
-async def toggle_sub(req: SubReq):
+def toggle_sub(req: SubReq):
     sess = get_session(req.sid)
     s = _sub(sess, req)
     s['active'] = not s['active']
@@ -493,21 +517,22 @@ async def sample(req: SampleReq):
 
 
 @router.post("/cluster")
-async def cluster(req: ClusterReq):
+def cluster(req: ClusterReq):
     sess = get_session(req.sid)
     try:
         params = ColorParams(k=req.k, L_thresh=req.l, C_thresh=req.c, ab_step=req.ab, weight_L=0, weight_a=1,
                              weight_b=1, weight_C=0, weight_h=0, random_seed=42).validate()
     except ParamError as e:
         raise AnnotatorError(str(e))
-    res = analyze_histogram(color_histogram(sess['raw_adj'].reshape(-1, 3), keep_inverse=False), params)
+    with cpu_slot():
+        res = analyze_histogram(color_histogram(sess['raw_adj'].reshape(-1, 3), keep_inverse=False), params)
     results = [{"label": c.label, "percent": c.percent, "hex": c.hex} for c in res.clusters]
     sess['clusters'] = results
     return {"clusters": results, "notes": res.warnings}
 
 
 @router.get("/report_data")
-async def report_data(sid: str = ""):
+def report_data(sid: str = ""):
     sess = get_session(sid)
     adj = sess['raw_adj']
     layers = []
@@ -525,14 +550,15 @@ async def report_data(sid: str = ""):
 
 
 @router.get("/report")
-async def report(sid: str = ""):
+def report(sid: str = ""):
     sess = get_session(sid)
-    pdf = annotator_pdf(sess, composite)
+    with cpu_slot():
+        pdf = annotator_pdf(sess, composite)
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": "attachment;filename=report.pdf"})
 
 
 @router.get("/export_project")
-async def export_project(sid: str = ""):
+def export_project(sid: str = ""):
     sess = get_session(sid)
     layers_export = {}
     for name, data in sess['layers'].items():
@@ -543,7 +569,7 @@ async def export_project(sid: str = ""):
 
 
 @router.post("/import_project")
-async def import_project(data: dict):
+def import_project(data: dict):
     try:
         arr = np.asarray(open_image(base64.b64decode(data['image_jpg'])).convert('RGB')).copy()
         layers = {}

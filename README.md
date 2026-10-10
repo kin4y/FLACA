@@ -79,19 +79,25 @@ percentage stays within ±0.5 percentage points and every center within ΔE₀�
 ## Benchmark
 
 12 MP photo (4000×3000, procedural, `bench.py`), default web settings (k=5),
-measured on an Apple M1 (8 cores, 16 GB):
+measured on an Apple M1 (8 cores, 16 GB). The Oracle Cloud Ampere A1 cores are
+roughly half as fast, so expect about twice these v2 times there.
 
 | Stage | before v2 | v2 |
 |---|---:|---:|
-| load | 196 ms | |
-| Lab conversion | 1283 ms | |
-| bins | 11843 ms | |
-| k-means | 87 ms | |
-| render (plots, masks) | 3718 ms | |
-| **total** | **17.1 s** | |
-| upload → results page (HTTP) | 17.8 s | |
-| peak memory, 12 MP | 2.4 GB | |
-| peak memory, 24 MP | 3.3 GB (37.1 s) | |
+| load | 196 ms | 61 ms |
+| Lab conversion (v2: unique-color histogram + Lab) | 1283 ms | 180 ms |
+| bins | 11843 ms | 3 ms |
+| k-means | 87 ms | 53 ms |
+| render (v2: label map + preview for the browser) | 3718 ms | 221 ms |
+| **total** | **17.1 s** | **0.52 s** |
+| upload → results page ready (HTTP) | 17.8 s | 0.55 s |
+| switching clusters on the results page | new PNG per cluster | instant (drawn in the browser) |
+| peak memory, 12 MP | 2.4 GB | 0.72 GB |
+| 24 MP: time / peak memory (HTTP) | 37.1 s / 3.3 GB | 0.93 s / 1.18 GB |
+
+Annotator on a 1000×750 photo (server time, `Server-Timing` header): tolerance
+change 33 ms, color change 40 ms, adjustment slider 67–77 ms, denoise 0.4 s once
+per strength (cached afterwards; other sliders stay fast while it is on).
 
 ## Working-resolution study
 

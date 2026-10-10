@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -54,6 +55,8 @@ async def validation_error(request: Request, exc: RequestValidationError):
                         status_code=400)
 
 # Mount Static Directories
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+app.mount("/static", StaticFiles(directory=ASSETS_DIR), name="static")
 app.mount("/static_results", StaticFiles(directory=STATIC_DIR), name="static_results")
 app.mount("/temp_uploads", StaticFiles(directory=TEMP_DIR), name="temp_uploads")
 

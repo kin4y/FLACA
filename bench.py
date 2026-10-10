@@ -114,11 +114,13 @@ def v2_pipeline(path, k=5, timer=None, **kw):
 
 def http_flow(client, data):
     """The web app's flow from upload to a results page; returns the asset URLs the page loads first."""
-    import re
     r = client.post("/color_analyze", files={"ref_image": ("photo.jpg", data, "image/jpeg")},
                     data={"k": "5"}, follow_redirects=False)
-    page = client.get(r.headers["location"]).text
-    return re.findall(r'src="(/static_results/[^"]+)"', page)
+    sid = r.headers["location"].rsplit("/", 1)[1]
+    client.get(r.headers["location"])
+    meta = client.get(f"/api/v1/analyses/{sid}").json()
+    return [meta["preview"]["photo_url"], meta["preview"]["labels_url"], "/static/js/results.js",
+            "/static/js/labelview.js", "/static/js/charts.js"]
 
 
 def http_bench(path):

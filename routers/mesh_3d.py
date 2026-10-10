@@ -13,7 +13,7 @@ from PIL import Image
 from config import TEMP_DIR
 from flaca.io import ImageLoadError, open_image
 from flaca.mesh import MeshError, load_mesh, uv_coverage_mask
-from hosting import SESSIONS
+from hosting import SESSIONS, cpu_slot
 from ui_templates import page_layout
 
 router = APIRouter()
@@ -39,7 +39,7 @@ async def mesh_upload_page():
     return page_layout(main, sidebar=None)
 
 @router.post("/api/process_mesh")
-async def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = File(...)):
+def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = File(...)):
     base_id = uuid.uuid4().hex
     obj_path = os.path.join(TEMP_DIR, f"model_{base_id}.obj")
     tex_path = os.path.join(TEMP_DIR, f"texture_{base_id}.png")
@@ -48,11 +48,12 @@ async def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = 
     with open(tex_path, "wb") as f: shutil.copyfileobj(tex_file.file, f)
 
     try:
-        mesh = load_mesh(obj_path)
-        total_area = float(mesh.area)
-        tex_arr = np.array(open_image(tex_path).convert("RGBA"))
-        h, w = tex_arr.shape[:2]
-        tex_arr[:, :, 3] = uv_coverage_mask(mesh, w, h)
+        with cpu_slot():
+            mesh = load_mesh(obj_path)
+            total_area = float(mesh.area)
+            tex_arr = np.array(open_image(tex_path).convert("RGBA"))
+            h, w = tex_arr.shape[:2]
+            tex_arr[:, :, 3] = uv_coverage_mask(mesh, w, h)
 
         masked_tex_filename = f"masked_tex_{base_id}.png"
         masked_tex_path = os.path.join(TEMP_DIR, masked_tex_filename)
@@ -70,7 +71,7 @@ async def process_mesh(obj_file: UploadFile = File(...), tex_file: UploadFile = 
         return page_layout("<h3>❌ Mesh Processing Error</h3><p>The model or texture could not be processed.</p>")
 
 @router.post("/api/export_mesh_result")
-async def export_mesh_result(bundle_id: str = Form(...)):
+def export_mesh_result(bundle_id: str = Form(...)):
     sess = SESSIONS.get(bundle_id, "color")
     if not sess: return JSONResponse({"error": "Session expired"}, 400)
 
@@ -81,28 +82,29 @@ async def export_mesh_result(bundle_id: str = Form(...)):
                 sess["obj_path"] = json.load(f).get("obj_path")
         except (OSError, ValueError):
             return JSONResponse({"error": "This analysis did not come from a 3D model."}, 400)
-    labels = an.labels
-    h, w = labels.shape
+    with cpu_slot():
+        labels = an.labels
+        h, w = labels.shape
 
-    # 1. "All colors" texture, 2. one transparent texture per cluster
-    clustered_img_all = np.zeros((h, w, 4), dtype=np.uint8)
-    cluster_info = {}
-    for c in an.clusters:
-        sel = labels == c.index
-        clustered_img_all[sel] = [*c.rgb, 255]
-        single_img = np.zeros((h, w, 4), dtype=np.uint8)
-        single_img[sel] = [*c.rgb, 255]
-        single_filename = f"tex_{bundle_id}_c{c.index}.png"
-        cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, single_filename)), cv2.cvtColor(single_img, cv2.COLOR_RGBA2BGRA))
-        cluster_info[c.index] = {
-            "label": c.label,
-            "percent": c.percent,
-            "color": c.hex,
-            "url": f"/temp_uploads/{single_filename}"
-        }
+        # 1. "All colors" texture, 2. one transparent texture per cluster
+        clustered_img_all = np.zeros((h, w, 4), dtype=np.uint8)
+        cluster_info = {}
+        for c in an.clusters:
+            sel = labels == c.index
+            clustered_img_all[sel] = [*c.rgb, 255]
+            single_img = np.zeros((h, w, 4), dtype=np.uint8)
+            single_img[sel] = [*c.rgb, 255]
+            single_filename = f"tex_{bundle_id}_c{c.index}.png"
+            cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, single_filename)), cv2.cvtColor(single_img, cv2.COLOR_RGBA2BGRA))
+            cluster_info[c.index] = {
+                "label": c.label,
+                "percent": c.percent,
+                "color": c.hex,
+                "url": f"/temp_uploads/{single_filename}"
+            }
 
-    tex_all_filename = f"tex_{bundle_id}_all.png"
-    cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, tex_all_filename)), cv2.cvtColor(clustered_img_all, cv2.COLOR_RGBA2BGRA))
+        tex_all_filename = f"tex_{bundle_id}_all.png"
+        cv2.imwrite(sess.add_file(os.path.join(TEMP_DIR, tex_all_filename)), cv2.cvtColor(clustered_img_all, cv2.COLOR_RGBA2BGRA))
 
     sess["mesh_textures"] = {
         "all": f"/temp_uploads/{tex_all_filename}",

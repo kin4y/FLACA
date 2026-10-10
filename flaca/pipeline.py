@@ -5,6 +5,7 @@ resolution (the uploaded size, or smaller only if shrink_img < 1). The
 working resolution (<= 2 MP by default) is used for previews and maps only;
 see the README's working-resolution study for why.
 """
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -12,6 +13,7 @@ from typing import Optional
 import numpy as np
 
 from . import color as _color
+from .cache import LRU, array_digest, file_digest, params_key
 from .io import Picture, fit_size, load_picture, resize_labels, resize_mask, resize_rgb
 from .params import ColorParams
 
@@ -28,6 +30,8 @@ class Analysis:
     picture: Picture              # the analyzed image (after shrink_img)
     valid: np.ndarray             # (H, W) bool analyzed pixels
     timings: dict = field(default_factory=dict)
+    _previews: dict = field(default_factory=dict, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def clusters(self):
@@ -46,6 +50,17 @@ class Analysis:
         rgb = resize_rgb(self.picture.rgb, (w, h), self.picture.alpha)
         labels = resize_labels(self.labels, (w, h), self.result.k)
         return rgb, labels, resize_mask(self.valid, (w, h))
+
+    def preview_assets(self, max_mp=PREVIEW_MP):
+        """{'width', 'height', 'jpeg', 'labels_png'} at the working resolution, computed once."""
+        from .io import encode_jpeg
+        from .render import label_map_png
+        with self._lock:
+            if max_mp not in self._previews:
+                rgb, labels, _ = self.preview(max_mp)
+                self._previews[max_mp] = {"width": rgb.shape[1], "height": rgb.shape[0],
+                                          "jpeg": encode_jpeg(rgb, 90), "labels_png": label_map_png(labels)}
+            return self._previews[max_mp]
 
 
 class _NullTimer:
@@ -83,49 +98,119 @@ class _Timings:
         return _Stage()
 
 
-def analyze_picture(pic, params, object_mask=None, timer=None):
-    """Clusters the colors of `pic`. object_mask (bool, any size) limits the analysis to the object."""
+@dataclass
+class Prepared:
+    """Everything about an image that does not depend on the parameters: the decoded
+    picture and the histogram of all its pixels' colors (with each pixel's color index)."""
+    picture: Picture
+    colors: np.ndarray    # (n, 3) uint8 unique colors of all pixels, sorted by RGB code
+    lab: np.ndarray       # (n, 3) their Lab values
+    inverse: np.ndarray   # (H*W,) int32 color index of every pixel
+    digest: Optional[str] = None
+
+
+def prepare(pic, digest=None, timer=None):
     t = _Timings(timer)
+    with t("lab"):
+        hist = _color.color_histogram(pic.rgb.reshape(-1, 3), keep_inverse=True)
+        lab = _color.srgb_to_lab(hist.colors)
+    return Prepared(pic, hist.colors, lab, hist.inverse, digest)
+
+
+def _valid_mask(pic, object_mask):
     valid = pic.valid
     if object_mask is not None:
         valid = valid & resize_mask(np.asarray(object_mask, bool), pic.size)
+    return valid
+
+
+def analyze_prepared(prep, params, object_mask=None, timer=None):
+    """Clusters the colors of the prepared image. object_mask (bool, any size) limits the
+    analysis to the object; pixels outside get the label NOT_ANALYZED."""
+    t = _Timings(timer)
+    pic = prep.picture
+    valid = _valid_mask(pic, object_mask)
     valid_flat = valid.reshape(-1)
     n_valid = int(np.count_nonzero(valid_flat))
     if n_valid == 0:
         raise ValueError("The provided image/mask contains no valid visible pixels to analyze.")
+    everything = n_valid == valid_flat.size
     with t("lab"):
-        rgb_flat = pic.rgb.reshape(-1, 3)
-        pixels = rgb_flat if n_valid == valid_flat.size else rgb_flat[valid_flat]
-        hist = _color.color_histogram(pixels, keep_inverse=True)
-        del pixels
-        lab = _color.srgb_to_lab(hist.colors)
+        # Histogram of the analyzed pixels only: count every color, drop the absent ones
+        inv = prep.inverse if everything else prep.inverse[valid_flat]
+        counts = np.bincount(inv, minlength=len(prep.colors))
+        present = counts > 0
+        if present.all():
+            colors, lab, cnt, inv_valid = prep.colors, prep.lab, counts, inv
+        else:
+            remap = np.cumsum(present, dtype=np.int32) - 1
+            colors, lab, cnt = prep.colors[present], prep.lab[present], counts[present]
+            inv_valid = remap[inv]
     with t("bins"):
-        bins = _color.make_bins(lab, hist.counts, params.L_thresh, params.C_thresh, params.ab_step)
+        bins = _color.make_bins(lab, cnt.astype(np.int64), params.L_thresh, params.C_thresh, params.ab_step)
     with t("kmeans"):
         fit = _color.cluster_bins(bins, params.k, params.weights, params.random_seed)
-        clusters = _color.build_clusters(bins, fit.labels, fit.k, hist.total)
+        total = int(cnt.sum())
+        clusters = _color.build_clusters(bins, fit.labels, fit.k, total)
         result = _color.ColorResult(k_requested=params.k, clusters=clusters, bins=bins, bin_labels=fit.labels,
-                                    color_labels=fit.labels[bins.color_to_bin], total=hist.total,
+                                    color_labels=fit.labels[bins.color_to_bin], total=total,
                                     features=fit.features, warnings=fit.notes)
     with t("labels"):
         color_cluster = result.color_labels.astype(np.uint8)
-        if n_valid == valid_flat.size:
-            labels = color_cluster[hist.inverse]
+        if everything:
+            labels = color_cluster[inv_valid]
         else:
             labels = np.full(valid_flat.size, NOT_ANALYZED, np.uint8)
-            labels[valid_flat] = color_cluster[hist.inverse]
+            labels[valid_flat] = color_cluster[inv_valid]
         labels = labels.reshape(valid.shape)
     return Analysis(params=params, result=result, labels=labels, picture=pic, valid=valid, timings=t.data)
 
 
+def analyze_picture(pic, params, object_mask=None, timer=None):
+    """Clusters the colors of `pic` (see analyze_prepared)."""
+    return analyze_prepared(prepare(pic, timer=timer), params, object_mask, timer)
+
+
 def run_analysis(src, params, object_mask=None, timer=None):
-    """Loads an image file/bytes and analyzes it."""
+    """Loads an image file/bytes and analyzes it (no caching)."""
     t = _Timings(timer)
     with t("load"):
         pic = load_picture(src, shrink_img=params.shrink_img)
     an = analyze_picture(pic, params, object_mask=object_mask, timer=timer)
     an.timings = {**t.data, **an.timings}
     return an
+
+
+# --------------------------------------------------------------------------------------
+# Cached analysis for the web app
+# --------------------------------------------------------------------------------------
+
+_PREPARED = LRU(3)   # (file digest, shrink_img) -> Prepared
+_RESULTS = LRU(8)    # (file digest, parameters, mask digest) -> Analysis (shared, read-only)
+
+
+def cached_analysis(path, params, object_mask=None, digest=None):
+    """Like run_analysis for a file on disk, but the same image is decoded and histogrammed
+    only once, and the same image + parameters + mask returns the cached Analysis.
+
+    Returns (analysis, cache_hit). Treat the returned Analysis as read-only: it may be
+    shared between sessions.
+    """
+    digest = digest or file_digest(path)
+    key = (digest, params_key(params.to_dict()), array_digest(object_mask))
+    hit = _RESULTS.get(key)
+    if hit is not None:
+        return hit, True
+    t = _Timings()
+    pkey = (digest, params.shrink_img)
+    prep = _PREPARED.get(pkey)
+    if prep is None:
+        with t("load"):
+            pic = load_picture(path, shrink_img=params.shrink_img)
+        prep = _PREPARED.put(pkey, prepare(pic, digest, timer=t))
+    an = analyze_prepared(prep, params, object_mask, timer=t)
+    an.timings = t.data
+    return _RESULTS.put(key, an), False
 
 
 def bench_pipeline(path, k=5, timer=None, full_res=False):

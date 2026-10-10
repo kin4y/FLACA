@@ -35,21 +35,29 @@ def working_copy(img):
     return np.asarray(img).copy()
 
 
-def apply_adjustments(arr, adjs):
-    """Brightness, contrast, saturation, hue, gamma, blur, temperature/tint, denoise (in that order)."""
+def denoise(arr, strength):
+    """Non-local-means denoising (slow: run once per strength and cache, see AdjustCache)."""
+    if strength <= 0:
+        return arr
+    bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    return cv2.cvtColor(cv2.fastNlMeansDenoisingColored(bgr, None, strength, strength, 7, 21), cv2.COLOR_BGR2RGB)
+
+
+def apply_tone(arr, adjs):
+    """Brightness, contrast, saturation, sharpness, hue, gamma, blur, temperature/tint (in that order)."""
     adjs = clean_adjustments(adjs)
     img = Image.fromarray(arr)
-    img = ImageEnhance.Brightness(img).enhance(adjs["bri"])
-    img = ImageEnhance.Contrast(img).enhance(adjs["con"])
-    img = ImageEnhance.Color(img).enhance(adjs["sat"])
-
-    cv_img = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+    for key, enhancer in (("bri", ImageEnhance.Brightness), ("con", ImageEnhance.Contrast),
+                          ("sat", ImageEnhance.Color), ("sha", ImageEnhance.Sharpness)):
+        if adjs[key] != 1.0:
+            img = enhancer(img).enhance(adjs[key])
+    cv_img = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
     if adjs["hue"] != 0:
         hsv = cv2.cvtColor(cv_img, cv2.COLOR_BGR2HSV).astype(np.float32)
         hsv[:, :, 0] = (hsv[:, :, 0] + adjs["hue"]) % 180
         cv_img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-    if adjs["gam"] != 1.0:
-        table = np.array([((i / 255.0) ** (1.0 / adjs["gam"])) * 255 for i in np.arange(0, 256)]).astype("uint8")
+    if adjs["gam"] != 1.0 and adjs["gam"] > 0:
+        table = (((np.arange(256) / 255.0) ** (1.0 / adjs["gam"])) * 255).astype(np.uint8)
         cv_img = cv2.LUT(cv_img, table)
     if adjs["blu"] > 0:
         k = int(adjs["blu"]) * 2 + 1
@@ -60,9 +68,47 @@ def apply_adjustments(arr, adjs):
         b -= adjs["tem"]
         g += adjs["tin"]
         cv_img = cv2.merge([np.clip(b, 0, 255), np.clip(g, 0, 255), np.clip(r, 0, 255)]).astype(np.uint8)
-    if adjs["den"] > 0:
-        cv_img = cv2.fastNlMeansDenoisingColored(cv_img, None, adjs["den"], adjs["den"], 7, 21)
     return cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+
+
+def apply_adjustments(arr, adjs):
+    """All adjustments: denoise first (on the original), then the tone adjustments."""
+    adjs = clean_adjustments(adjs)
+    return apply_tone(denoise(arr, adjs["den"]), adjs)
+
+
+class AdjustCache:
+    """Caches each stage of the annotator's image pipeline for one photo.
+
+    Denoise runs on the original and is redone only when its strength changes;
+    the tone adjustments and the Lab image are redone only when a tone slider
+    changes; the distance map only when the color or the weights change.
+    """
+
+    def __init__(self, rgb):
+        self.orig = rgb
+        self._den = (0.0, rgb)
+        self._adj = None   # (tone key, adjusted rgb, lab)
+        self._dist = None  # (key, distance map)
+
+    def adjusted(self, adjs):
+        adjs = clean_adjustments(adjs)
+        if self._den[0] != adjs["den"]:
+            self._den = (adjs["den"], denoise(self.orig, adjs["den"]))
+            self._adj = None
+        key = tuple((k, adjs[k]) for k in sorted(adjs) if k != "den")
+        if self._adj is None or self._adj[0] != key:
+            rgb = apply_tone(self._den[1], adjs)
+            self._adj = (key, rgb, image_lab(rgb))
+            self._dist = None
+        return self._adj[1], self._adj[2]
+
+    def distance(self, adjs, target_rgb, wl=1.0, wa=1.0, wb=1.0):
+        rgb, lab = self.adjusted(adjs)
+        key = (self._adj[0], tuple(int(v) for v in target_rgb), float(wl), float(wa), float(wb))
+        if self._dist is None or self._dist[0] != key:
+            self._dist = (key, distance_map(lab, target_rgb, wl, wa, wb))
+        return rgb, self._dist[1]
 
 
 def image_lab(rgb):

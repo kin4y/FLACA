@@ -61,9 +61,14 @@ _LUT_MIN_PIXELS = 1_500_000  # above this, a 2^24 lookup table beats sorting
 
 
 def pack_rgb(rgb_flat):
-    """(N, 3) uint8 -> (N,) int32 codes 0xRRGGBB."""
+    """(N, 3) uint8 -> (N,) int32 codes 0xRRGGBB (built in place: one int32 array, no temporaries)."""
     rgb_flat = np.asarray(rgb_flat).reshape(-1, 3)
-    return (rgb_flat[:, 0].astype(np.int32) << 16) | (rgb_flat[:, 1].astype(np.int32) << 8) | rgb_flat[:, 2]
+    codes = rgb_flat[:, 0].astype(np.int32)
+    codes <<= 8
+    codes |= rgb_flat[:, 1]
+    codes <<= 8
+    codes |= rgb_flat[:, 2]
+    return codes
 
 
 def unpack_rgb(codes):
@@ -94,7 +99,9 @@ def color_histogram(rgb_flat, keep_inverse=True):
         if keep_inverse:
             lut = np.empty(1 << 24, np.int32)
             lut[uniq] = np.arange(uniq.size, dtype=np.int32)
-            inverse = lut[codes]
+            # Look the codes up in place: the code array becomes the index array
+            np.take(lut, codes, out=codes)
+            inverse = codes
     else:
         if keep_inverse:
             uniq, inverse, counts = np.unique(codes, return_inverse=True, return_counts=True)

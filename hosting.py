@@ -5,11 +5,14 @@ Everything here is driven by environment variables, so local use is unchanged:
   FLACA_ENABLE_MESH   "0" hides the 3D mesh tool (default "1")
   FLACA_MAX_AGE_MIN   minutes before uploads/results/sessions are cleaned up (default 60)
   FLACA_MAX_SESSIONS  max in-memory sessions per tool before the oldest are dropped (default 20)
+  FLACA_MAX_PARALLEL  how many CPU-heavy requests (analyses, PDFs, ...) run at the same time (default 2)
 """
 import asyncio
 import os
 import secrets
+import threading
 import time
+from contextlib import contextmanager
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -21,11 +24,23 @@ TOKENS = {t.strip() for t in os.environ.get("FLACA_TOKENS", "").split(",") if t.
 ENABLE_MESH = os.environ.get("FLACA_ENABLE_MESH", "1") != "0"
 MAX_AGE_SEC = int(os.environ.get("FLACA_MAX_AGE_MIN", "60")) * 60
 MAX_SESSIONS = int(os.environ.get("FLACA_MAX_SESSIONS", "20"))
+MAX_PARALLEL = max(1, int(os.environ.get("FLACA_MAX_PARALLEL", "2")))
 
 COOKIE_NAME = "flaca_token"
 
 # One session store for every tool (color analysis, annotator, ...)
 SESSIONS = SessionStore(max_per_kind=MAX_SESSIONS, max_age_sec=MAX_AGE_SEC)
+
+# CPU-heavy endpoints are plain `def` functions (FastAPI runs them in its threadpool)
+# and wrap their work in cpu_slot(), so at most MAX_PARALLEL of them compute at once
+# while the event loop stays free for page loads and other requests.
+_CPU = threading.BoundedSemaphore(MAX_PARALLEL)
+
+
+@contextmanager
+def cpu_slot():
+    with _CPU:
+        yield
 
 DENIED_PAGE = """
 <!doctype html><html><head><meta charset="utf-8"><title>FLACA - Access required</title></head>

@@ -7,6 +7,7 @@ import uuid
 from config import TEMP_DIR
 from flaca.cutout import cut_polygons, parse_color
 from flaca.io import ImageLoadError, encode_png, load_picture
+from hosting import cpu_slot
 from ui_templates import page_layout
 
 router = APIRouter()
@@ -113,23 +114,25 @@ async def polygon_cutter_page():
     return page_layout(main, sidebar)
 
 @router.post("/api/process_cut_download")
-async def process_cut_download(image: UploadFile = File(...), meta: str = Form(...)):
+def process_cut_download(image: UploadFile = File(...), meta: str = Form(...)):
     m = _parse_meta(meta)
     try:
-        b_out, mime = cut_polygons_from_image_bytes(await image.read(), m.get("polygons", []),
-                                                    background=parse_color(m.get("background", "255,255,255")),
-                                                    export_alpha=m.get("alpha", True), crop_to_poly=m.get("crop", False))
+        with cpu_slot():
+            b_out, mime = cut_polygons_from_image_bytes(image.file.read(), m.get("polygons", []),
+                                                        background=parse_color(m.get("background", "255,255,255")),
+                                                        export_alpha=m.get("alpha", True), crop_to_poly=m.get("crop", False))
     except ImageLoadError as e:
         return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     return Response(b_out, media_type=mime)
 
 @router.post("/api/process_cut_and_store")
-async def process_cut_and_store(image: UploadFile = File(...), meta: str = Form(...)):
+def process_cut_and_store(image: UploadFile = File(...), meta: str = Form(...)):
     m = _parse_meta(meta)
     try:
-        b_out, _ = cut_polygons_from_image_bytes(await image.read(), m.get("polygons", []),
-                                                 background=parse_color(m.get("background", "255,255,255")),
-                                                 export_alpha=True, crop_to_poly=m.get("crop", False))
+        with cpu_slot():
+            b_out, _ = cut_polygons_from_image_bytes(image.file.read(), m.get("polygons", []),
+                                                     background=parse_color(m.get("background", "255,255,255")),
+                                                     export_alpha=True, crop_to_poly=m.get("crop", False))
     except ImageLoadError as e:
         return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     fname = f"cut_{uuid.uuid4().hex}.png"
