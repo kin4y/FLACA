@@ -82,10 +82,12 @@ def majority_smooth(labels, sp_small, k):
 def region_stats(labels, k, pixel_scale=1.0, min_patch_px=None):
     """Patch statistics per cluster on a (working-resolution) label map.
 
+    k: number of clusters, or an explicit list of the label values to describe.
     pixel_scale: original pixels per label-map pixel (along one axis), so that sizes
     are reported in original pixels. Patches smaller than min_patch_px (label-map
     pixels; default 0.005 % of the analyzed area, at least 3) count as specks.
     """
+    values = list(range(k)) if isinstance(k, int) else list(k)
     analyzed = labels < 250
     total = int(analyzed.sum())
     if total == 0:
@@ -97,7 +99,7 @@ def region_stats(labels, k, pixel_scale=1.0, min_patch_px=None):
         min_patch_px = max(3, int(round(total * 5e-5)))
     out = []
     a2 = pixel_scale ** 2
-    for c in range(k):
+    for c in values:
         m = labels == c
         area = int(m.sum())
         if area == 0:

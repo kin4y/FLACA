@@ -25,14 +25,22 @@ def _decode_png(content):
 def test_home(client):
     r = client.get("/")
     assert r.status_code == 200
-    for href in ("/polygon_cutter", "/color_analysis", "/annotator"):
-        assert href in r.text
+    for href in ("/color", "/annotate", "/cut", "/mesh"):
+        assert f'href="{href}"' in r.text
+    for img in ("home_measure.jpg", "home_mark.jpg", "home_cut.jpg"):
+        assert client.get(f"/static/img/{img}").status_code == 200
+
+
+def test_old_urls_redirect(client):
+    for old, new in [("/polygon_cutter", "/cut"), ("/color_analysis", "/color")]:
+        r = client.get(old, follow_redirects=False)
+        assert r.status_code in (301, 302, 303, 307, 308) and r.headers["location"] == new
 
 
 # ---------------------------------------------------------------- polygon cutter
 
 def test_polygon_page(client):
-    r = client.get("/polygon_cutter")
+    r = client.get("/polygon_cutter")  # redirects to /cut
     assert r.status_code == 200 and "canvas" in r.text
 
 

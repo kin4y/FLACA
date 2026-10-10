@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Color measurement for archaeology{% endblock %}
+{% block main %}
+<div class="hero">
+  <h1>Measure the colors of objects</h1>
+  <p>FLACA groups the colors of a photographed object (pottery, plaster, stone, textiles) and tells you how much of its surface each color covers.</p>
+</div>
+<div class="tools">
+  <a class="tool-card" href="/color">
+    <img src="/static/img/home_measure.jpg" alt="A sherd photo next to its color map" width="640" height="400">
+    <div class="body"><h2>Measure colors</h2><p>Upload a photo; FLACA finds the object and measures its colors automatically.</p></div>
+  </a>
+  <a class="tool-card" href="/annotate">
+    <img src="/static/img/home_mark.jpg" alt="A wall painting with all blue areas highlighted" width="640" height="400">
+    <div class="body"><h2>Mark colors by hand</h2><p>Pick a color, see every similar pixel, and save named layers.</p></div>
+  </a>
+  <a class="tool-card" href="/cut">
+    <img src="/static/img/home_cut.jpg" alt="A sherd cut out of its photo" width="640" height="400">
+    <div class="body"><h2>Cut out an object</h2><p>Outline the object or let FLACA find it, then export it or measure it.</p></div>
+  </a>
+  {% if enable_mesh %}
+  <a class="tool-card" href="/mesh">
+    <img src="/static/img/home_mesh.jpg" alt="A textured vase model" width="640" height="400">
+    <div class="body"><h2>3D model</h2><p>Measure the colors of a textured OBJ model and see them on the model, with real surface areas.</p></div>
+  </a>
+  {% endif %}
+</div>
+<section aria-labelledby="how-h" style="margin-top: 2.5rem">
+  <h2 id="how-h">How it works</h2>
+  <div class="how">
+    <div class="stepcard"><span class="num">1</span><div><strong>Upload a photo</strong><p class="small muted">Taken from above, in even light, on a plain background.</p></div></div>
+    <div class="stepcard"><span class="num">2</span><div><strong>Check the outline</strong><p class="small muted">FLACA separates the object from the background; you can adjust it.</p></div></div>
+    <div class="stepcard"><span class="num">3</span><div><strong>Read the results</strong><p class="small muted">Each color with its share of the surface, its Munsell approximation and where it is.</p></div></div>
+    <div class="stepcard"><span class="num">4</span><div><strong>Keep a record</strong><p class="small muted">Download a PDF report, the table, and the exact settings to reproduce the result.</p></div></div>
+  </div>
+  <p class="small muted" style="margin-top: 1.25rem">Colors are measured in the CIELab color space; pixels are grouped by their a*/b* color and clustered with k-means. Switch on <strong>Advanced</strong> (top right) for every parameter and the technical details.</p>
+</section>
+{% endblock %}

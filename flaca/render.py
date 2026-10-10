@@ -81,8 +81,10 @@ def _hulls(ax, bins, bin_labels, k, subset, x, y, cmap):
 
 
 def fig_panels(bins, bin_labels=None, k=0, title_suffix="", point_size=12, size_mode="sqrt",
-               top_n_chroma=None, top_n_achro=None):
-    """The two bin scatter panels: chromatic bins in (a*, b*) and achromatic bins in (L*, C)."""
+               top_n_chroma=None, top_n_achro=None, legend=None):
+    """The two bin scatter panels: chromatic bins in (a*, b*) and achromatic bins in (L*, C).
+
+    legend: optional [(cluster index, label), ...] (default C1..Ck)."""
     fig = Figure(figsize=(14, 7))
     axes = fig.subplots(1, 2)
     idx_chr = _top(np.flatnonzero(~bins.is_achro), bins.counts, top_n_chroma)
@@ -110,7 +112,8 @@ def fig_panels(bins, bin_labels=None, k=0, title_suffix="", point_size=12, size_
     ax.set_title(f"Achromatic (L*, C) {title_suffix}")
     ax.axis("off")
     if highlight:
-        handles = [Patch(facecolor=cmap(i), edgecolor="none", label=f"C{i + 1}") for i in range(k)]
+        entries = legend or [(i, f"C{i + 1}") for i in range(k)]
+        handles = [Patch(facecolor=cmap(i), edgecolor="none", label=lab) for i, lab in entries]
         ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.02, 0.5), frameon=False, title="Clusters")
     fig.tight_layout()
     return fig

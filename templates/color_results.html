@@ -111,9 +111,15 @@
 
     <section class="card" aria-labelledby="dl-h">
       <h2 id="dl-h">Download</h2>
+      <p class="small muted">Downloads include your renamed and merged colors.</p>
       <div class="row">
-        <a class="btn small" href="/api/v1/analyses/{{ aid }}/labels.png" download="flaca_label_map.png">Color map (PNG)</a>
-        <a class="btn small" href="/api/v1/analyses/{{ aid }}/charts/pie.png" download>Pie chart (PNG)</a>
+        <a class="btn primary" href="/api/v1/analyses/{{ aid }}/export.pdf" id="dl-pdf">PDF report</a>
+        <a class="btn" href="/api/v1/analyses/{{ aid }}/export.csv">Table (CSV)</a>
+        <a class="btn" href="/api/v1/analyses/{{ aid }}/export.json" title="Every parameter, to reproduce the result">Full data (JSON)</a>
+      </div>
+      <div class="row" style="margin-top: 0.5rem">
+        <a class="btn small" href="/api/v1/analyses/{{ aid }}/labels_full.png">Color map (PNG)</a>
+        <a class="btn small" href="/api/v1/analyses/{{ aid }}/export.zip">Masks per color (ZIP)</a>
       </div>
     </section>
   </div>

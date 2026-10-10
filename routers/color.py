@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from config import TEMP_DIR
 from flaca import render, smart
 from flaca.cache import file_digest
+from flaca.edits import EditError, apply_edits, clean_edits, remap_labels
 from flaca.io import ImageLoadError
 from flaca.params import DEFAULTS, ColorParams, ParamError
 from flaca.pipeline import cached_analysis
@@ -76,7 +77,8 @@ def start_analysis(up, params):
         mask = object_mask(up)
         an, cached = cached_analysis(up["path"], params, object_mask=mask, digest=up["digest"], picture=pic)
     return SESSIONS.new("color", analysis=an, params=params.to_dict(), upload_id=up.id, source_path=up["path"],
-                        outline=outline_json(up), scale=up.get("scale"), mesh=up.get("mesh"), cached=cached)
+                        outline=outline_json(up), scale=up.get("scale"), mesh=up.get("mesh"), cached=cached,
+                        upload_meta={"filename": up["filename"], "digest": up["digest"]})
 
 
 @router.post("/api/v1/analyses")
@@ -105,37 +107,60 @@ def _px_per_mm(sess, an):
     return sc["px_per_mm"] * an.params.shrink_img
 
 
+def mesh_areas(sess, an, remap):
+    """Model-unit areas per (merged) cluster: texel weights where the 3D workflow has them."""
+    mesh = sess.get("mesh")
+    if not mesh or not mesh.get("area"):
+        return None
+    up = SESSIONS.get(sess.get("upload_id"), "upload")
+    weights = up.get("texel_weights") if up else None
+    if weights is not None and weights.shape == an.labels.shape:
+        lab = remap_labels(an.labels, remap)
+        ok = lab < 250
+        sums = np.bincount(lab[ok], weights=weights[ok], minlength=an.result.k)
+        return {int(i): float(v) for i, v in enumerate(sums)}, True
+    # no weights (pre-v2 sidecar): share of texels times the total area
+    return None, False
+
+
 def analysis_json(aid, sess):
     an = sess["analysis"]
     p = an.params
+    groups, remap, edits = apply_edits(an.result, sess.get("edits"))
     with cpu_slot():
         prev = an.preview_assets()
         cache = sess.setdefault("_json_extras", {})
-        if "stats" not in cache:
-            labels = prev["labels"]
-            scale = an.size[0] / prev["width"]
-            cache["stats"] = region_stats(labels, an.result.k, pixel_scale=scale)
-            region = labels != 255
-            ppm = _px_per_mm(sess, an)
-            cache["shape"] = shape_descriptors(region, px_per_mm=ppm, pixel_scale=scale) \
+        scale = an.size[0] / prev["width"]
+        key = tuple(remap)
+        if cache.get("stats_key") != key:
+            labels = remap_labels(prev["labels"], remap)
+            cache["stats"] = {s_["cluster"]: s_ for s_ in region_stats(labels, [g["index"] for g in groups],
+                                                                       pixel_scale=scale)}
+            cache["stats_key"] = key
+        if "shape" not in cache:
+            region = prev["labels"] != 255
+            cache["shape"] = shape_descriptors(region, px_per_mm=_px_per_mm(sess, an), pixel_scale=scale) \
                 if an.has_outline else None
     base = f"/api/v1/analyses/{aid}"
     ppm = _px_per_mm(sess, an)
-    clusters = render.palette(an.result)
-    for c, st in zip(clusters, cache["stats"]):
-        c["stats"] = st
-        c["percent_of_object"] = 100.0 * c["count"] / an.region_pixels if an.region_pixels else c["percent"]
-        if ppm:
-            c["area_mm2"] = c["count"] / ppm ** 2
     mesh = sess.get("mesh")
-    if mesh and mesh.get("area"):
-        for c in clusters:
-            c["area_mesh"] = mesh["area"] * c["percent"] / 100.0
-    excluded = {k: {"pixels": v, "percent_of_object": 100.0 * v / an.region_pixels}
-                for k, v in an.excluded.items()}
+    areas = mesh_areas(sess, an, remap) if mesh else None
+    for g in groups:
+        g["stats"] = cache["stats"].get(g["index"])
+        g["percent_of_object"] = 100.0 * g["count"] / an.region_pixels if an.region_pixels else g["percent"]
+        if ppm:
+            g["area_mm2"] = g["count"] / ppm ** 2
+        if mesh and mesh.get("area"):
+            sums, weighted = areas if areas else (None, False)
+            g["area_mesh"] = sums[g["index"]] if weighted else mesh["area"] * g["percent"] / 100.0
+    excluded = {k_: {"pixels": v, "percent_of_object": 100.0 * v / an.region_pixels}
+                for k_, v in an.excluded.items()}
     tex = None
     if an.texture is not None:
-        tex = {"groups": an.texture.groups, "cross_pixels": [[int(v) for v in row] for row in an.texture.cross],
+        cross = np.zeros((an.result.k, an.texture.k), np.int64)
+        for i, row in enumerate(an.texture.cross):
+            cross[remap[i]] += np.asarray(row, np.int64)
+        tex = {"groups": an.texture.groups, "cross_pixels": {str(g["index"]): cross[g["index"]].tolist() for g in groups},
                "labels_url": f"{base}/texture.png"}
     return {
         "id": aid,
@@ -148,19 +173,39 @@ def analysis_json(aid, sess):
         "object_pixels": an.region_pixels,
         "k_requested": an.result.k_requested,
         "notes": an.result.warnings,
-        "clusters": clusters,
+        "clusters": groups,
+        "remap": remap,
+        "edits": {"names": {str(k_): v for k_, v in edits["names"].items()}, "merges": edits["merges"],
+                  "hidden": edits["hidden"]},
+        "original_clusters": render.palette(an.result),
         "excluded": excluded,
         "exclusion_codes": {str(code): name for code, name in EXCLUSION_NAMES.items()},
         "bins": render.bins_payload(an.result.bins, an.result.bin_labels, p.top_n_chroma, p.top_n_achro),
         "outline": sess.get("outline"),
         "shape": cache["shape"],
         "scale": sess.get("scale"),
-        "mesh": mesh,
+        "mesh": {k_: v for k_, v in mesh.items() if k_ != "obj_path"} if mesh else None,
         "texture": tex,
         "upload_id": sess.get("upload_id"),
         "cached": bool(sess.get("cached")),
-        "timings_ms": {k: round(v * 1000, 1) for k, v in an.timings.items()},
+        "timings_ms": {k_: round(v * 1000, 1) for k_, v in an.timings.items()},
     }
+
+
+class EditsReq(BaseModel):
+    names: dict = {}
+    merges: list = []
+    hidden: list = []
+
+
+@router.put("/api/v1/analyses/{aid}/edits")
+def put_edits(aid: str, req: EditsReq):
+    sess = _analysis_session(aid)
+    try:
+        sess["edits"] = clean_edits(req.model_dump(), sess["analysis"].result.k)
+    except (EditError, TypeError, ValueError) as e:
+        raise UploadProblem(str(e) if isinstance(e, EditError) else "These edits are not valid.")
+    return analysis_json(aid, sess)
 
 
 @router.get("/api/v1/analyses/{aid}")
@@ -194,6 +239,66 @@ def api_texture(aid: str):
         prev = an.preview_assets()
         small = cv2.resize(an.texture.labels_small, (prev["width"], prev["height"]), interpolation=cv2.INTER_NEAREST)
     return Response(render.label_map_png(small), media_type="image/png")
+
+
+def _report_figures(an, data):
+    """Classic matplotlib plots for the PDF, following the merges."""
+    p = an.params
+    remap = np.asarray(data["remap"])
+    legend = [(g["index"], g["label"]) for g in data["clusters"]]
+    figs = {}
+    if p.show_plots_final:
+        figs["panels"] = render.fig_to_png(render.fig_panels(
+            an.result.bins, remap[an.result.bin_labels], an.result.k, title_suffix="(Clustered)",
+            point_size=p.point_size, size_mode=p.size_mode, top_n_chroma=p.top_n_chroma, top_n_achro=p.top_n_achro,
+            legend=legend))
+    if p.show_plots_initial:
+        figs["bins"] = render.fig_to_png(render.fig_panels(
+            an.result.bins, None, 0, title_suffix="(Bins)", point_size=p.point_size, size_mode=p.size_mode,
+            top_n_chroma=p.top_n_chroma, top_n_achro=p.top_n_achro))
+    g = data["clusters"]
+    figs["pie"] = render.fig_to_png(render.fig_pie([c["count"] for c in g], [c["rgb"] for c in g],
+                                                   [c["label"] for c in g], [c["percent"] for c in g],
+                                                   show_labels=p.pie_show_labels))
+    return figs
+
+
+def _download(content, media_type, filename):
+    return Response(content, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.get("/api/v1/analyses/{aid}/export.{fmt}")
+def api_export(aid: str, fmt: str):
+    from flaca import report
+    sess = _analysis_session(aid)
+    an = sess["analysis"]
+    data = analysis_json(aid, sess)
+    meta = sess.get("upload_meta") or {}
+    stem = os.path.splitext(meta.get("filename") or "")[0][:40] or "analysis"
+    stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem)
+    if fmt == "json":
+        return _download(json.dumps(report.analysis_export(data, meta), indent=1, default=str).encode(),
+                         "application/json", f"flaca_{stem}.json")
+    if fmt == "csv":
+        return _download(report.analysis_csv(data).encode("utf-8-sig"), "text/csv", f"flaca_{stem}.csv")
+    with cpu_slot():
+        if fmt == "zip":
+            return _download(report.masks_zip(an, data, meta), "application/zip", f"flaca_{stem}_masks.zip")
+        if fmt == "pdf":
+            return _download(report.analysis_pdf(an, data, meta, _report_figures(an, data)), "application/pdf",
+                             f"flaca_{stem}.pdf")
+    return JSONResponse({"error": "not_found", "message": "Unknown export format."}, 404)
+
+
+@router.get("/api/v1/analyses/{aid}/labels_full.png")
+def api_labels_full(aid: str):
+    from flaca import report
+    sess = _analysis_session(aid)
+    an = sess["analysis"]
+    data_remap = apply_edits(an.result, sess.get("edits"))[1]
+    with cpu_slot():
+        png = render.label_map_png(report.label_map_full(an, data_remap))
+    return _download(png, "image/png", "flaca_label_map.png")
 
 
 @router.get("/api/v1/analyses/{aid}/charts/{name}.png")

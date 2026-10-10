@@ -10,6 +10,8 @@ Differences from before v2:
   cfg.n_clusters. The k actually used is `segmenter.n_clusters` and the message
   is in `segmenter.warnings` (and emitted as a Python warning).
 - Per-pixel Lab arrays (lab_flat, L, a, b, C) are computed on first access.
+- k_color_analysis's default thresholds are the documented L_thresh=10,
+  C_thresh=6 (they were 30 / 0.1); AnalysisConfig always used 10 / 6.
 """
 import warnings as _warnings
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ from PIL import Image
 from flaca import color as _color
 from flaca import render as _render
 from flaca.io import load_picture, open_image
+from flaca.params import C_THRESH, L_THRESH
 
 __all__ = ["AnalysisConfig", "ColorSegmenter", "ColorVisualizer", "k_color_analysis", "visualize_color_cluster"]
 
@@ -28,8 +31,8 @@ __all__ = ["AnalysisConfig", "ColorSegmenter", "ColorVisualizer", "k_color_analy
 @dataclass
 class AnalysisConfig:
     """Configuration for color segmentation."""
-    L_thresh: float = 10.0
-    C_thresh: float = 6.0
+    L_thresh: float = L_THRESH
+    C_thresh: float = C_THRESH
     ab_step: float = 1.0
     shrink_img: float = 1.0
     n_clusters: int = 4
@@ -187,8 +190,8 @@ def k_color_analysis(
     ref_image: Optional[str] = None,
     raw_rgb: Optional[np.ndarray] = None,
     k: int = 5,
-    L_thresh: float = 30.0,
-    C_thresh: float = 0.1,
+    L_thresh: float = L_THRESH,
+    C_thresh: float = C_THRESH,
     ab_step: float = 1.0,
     cluster_features: Dict[str, float] = None,
     point_size: int = 12,

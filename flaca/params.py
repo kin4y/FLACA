@@ -9,9 +9,12 @@ from typing import Optional
 FEATURES = ("L", "a", "b", "C", "h")
 
 # Chromatic/achromatic split: a pixel counts as achromatic (dark or grey) when
-# L* < L_THRESH or chroma < C_THRESH.
-L_THRESH = 30.0
-C_THRESH = 0.1
+# L* < L_THRESH or chroma < C_THRESH. These are the values of the method
+# documentation (Documentation/Color_Classification.pdf). Before v2 the web form
+# used 30 / 0.1, where almost nothing counted as grey; enter those in Advanced
+# mode to reproduce old results (see the README for how much this changes).
+L_THRESH = 10.0
+C_THRESH = 6.0
 
 MAX_K = 50
 

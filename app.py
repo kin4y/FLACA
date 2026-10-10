@@ -10,9 +10,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import uvicorn
 
 from config import STATIC_DIR, TEMP_DIR
-from ui_templates import page_layout
 from flaca.sessions import SessionExpired
 import hosting
+import web
 
 # Import the routers
 from routers import polygon, color, mesh_3d, annotator, uploads
@@ -84,35 +84,10 @@ async def annotate_alias():
 async def mesh_alias():
     return RedirectResponse("/mesh_upload", status_code=303)
 
-MESH_CARD = """
-<a href="/mesh_upload" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
-            <div style="font-size:3rem; margin-bottom:1rem;">☁️</div><h2>3D Mesh</h2><p style="color:var(--text-sub)">Analyze a textured OBJ model.</p>
-        </a>
-"""
-
 @app.get("/", response_class=HTMLResponse)
-async def home():
-    mesh_card = MESH_CARD if hosting.ENABLE_MESH else ""
-    main = f"""
-    <div style="text-align:center; max-width:700px; margin:0 auto;">
-        <h2 style="font-size:2rem; color:var(--text-main); margin-bottom:0.5rem;">Select a Tool</h2>
-        <p style="color:var(--text-sub);">Advanced digital tools for archaeological conservation and surface analysis.</p>
-    </div>
-    
-    <div class="landing-grid">
-        <a href="/polygon_cutter" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
-            <div style="font-size:3rem; margin-bottom:1rem;">✂️</div><h2>Polygon Cutter</h2><p style="color:var(--text-sub)">Mask artifacts & remove backgrounds.</p>
-        </a>
-        <a href="/color_analysis" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
-            <div style="font-size:3rem; margin-bottom:1rem;">🎨</div><h2>Color Analysis</h2><p style="color:var(--text-sub)">Automated clustering (FLACA).</p>
-        </a>
-        <a href="/annotator" style="background:var(--bg-panel); border-radius:var(--radius); padding:2rem; text-align:center; border:1px solid var(--border); text-decoration:none; color:inherit; display:block;">
-            <div style="font-size:3rem; margin-bottom:1rem;">🧪</div><h2>Color Annotator</h2><p style="color:var(--text-sub)">Pick a color, highlight similar pixels and group them.</p>
-        </a>
-        {mesh_card}
-    </div>
-    """
-    return page_layout(main, sidebar=None, show_nav=True)
+async def home(request: Request):
+    return web.render(request, "home.html", active="home")
+
 
 if __name__ == "__main__":
     print("🏺 Starting Archaeological Image Analysis Suite...")

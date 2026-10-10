@@ -1,7 +1,9 @@
-// Color analysis results: image views, cluster list, shape, statistics and charts.
-// Every view is drawn in the browser from one label map (see labelview.js).
+// Color analysis results: image views, the editable color list, shape, statistics, charts.
+// Every view is drawn in the browser from one label map (see labelview.js). Renaming,
+// hiding and merging colors are applied here at once and saved on the server, so the
+// downloads include them.
 
-import { api, el, fmtInt, isAdvanced } from './app.js';
+import { api, el, fmtInt, isAdvanced, toast } from './app.js';
 import { LabelView, loadLabels, loadPhoto } from './labelview.js';
 import { abChart, achroChart, barChart, downloadPng, pieChart } from './charts.js';
 
@@ -12,13 +14,16 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const TEXTURE_COLORS = [[253, 231, 37], [94, 201, 98], [33, 145, 140], [59, 82, 139], [68, 1, 84], [180, 222, 44],
   [53, 183, 121], [49, 104, 142], [72, 40, 120], [144, 215, 67], [30, 155, 138], [40, 174, 128]];
 
-function fmtArea(mm2) {
+const EYE = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><path stroke="currentColor" stroke-width="2" d="M3 3l18 18"/></svg>';
+
+export function fmtArea(mm2) {
   if (mm2 >= 1e6) return `${(mm2 / 1e6).toFixed(3)} m²`;
   if (mm2 >= 100) return `${(mm2 / 100).toFixed(mm2 >= 1e4 ? 1 : 2)} cm²`;
   return `${mm2.toFixed(1)} mm²`;
 }
 
-function meshArea(v, unit) { return `${v.toPrecision(4)} ${unit}²`; }
+const cap = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
 export async function initResults({ analysisUrl }) {
   const status = $('#view-status');
@@ -29,41 +34,152 @@ export async function initResults({ analysisUrl }) {
     status.textContent = e.message;
     return;
   }
-  const clusters = data.clusters.map(c => ({ ...c, display: c.name ? `${c.name} (${c.label})` : c.label }));
   const [photo, labels] = await Promise.all([loadPhoto(data.preview.photo_url), loadLabels(data.preview.labels_url)]);
   const canvas = $('#view-canvas');
-  const view = new LabelView(canvas, photo, labels, clusters);
-  const state = { mode: 'highlight', selected: clusters.length ? 0 : null, grouping: 'color' };
+  const k = data.original_clusters.length;
+  const view = new LabelView(canvas, photo, labels, data.original_clusters);
+  const state = { mode: 'highlight', selected: null, grouping: 'color' };
   let textureLabels = null;
   const textureGroups = data.texture ? data.texture.groups.map((g, i) => ({ ...g, rgb: TEXTURE_COLORS[i % TEXTURE_COLORS.length],
     display: `${g.label} ${g.name}` })) : [];
 
-  // ---------------------------------------------------------------- cluster list
+  // ---------------------------------------------------------------- the current (edited) clusters
+  let groups = [], byIndex = new Map();
+  function useData(d) {
+    data = d;
+    groups = d.clusters.map(c => ({ ...c, display: `${cap(c.name) || c.label} (${c.label})` }));
+    byIndex = new Map(groups.map(g => [g.index, g]));
+    if (state.grouping === 'color') applyToView();
+    if (state.selected !== null && !byIndex.has(state.selected)) state.selected = null;
+  }
+  function applyToView() {
+    const pal = new Array(k).fill(null).map(() => ({ rgb: [255, 0, 255] }));
+    groups.forEach(g => { pal[g.index] = { rgb: g.rgb }; });
+    view.setPalette(pal);
+    view.setRemap(Object.fromEntries(data.remap.map((r, i) => [i, r])));
+    view.hidden = new Set(data.edits.hidden);
+  }
+  useData(data);
+  if (groups.length) state.selected = groups[0].index;
+
+  async function saveEdits(edits, message, undoEdits) {
+    try {
+      useData(await api(`${analysisUrl}/edits`, { method: 'PUT', json: edits }));
+      redraw();
+      if (message) {
+        const t = el('div', { class: 'toast' }, message + ' ');
+        if (undoEdits) t.append(el('button', { class: 'btn small', type: 'button', text: 'Undo', onclick: () => { t.remove(); saveEdits(undoEdits); } }));
+        let box = document.querySelector('.toasts');
+        if (!box) { box = el('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.append(box); }
+        box.append(t);
+        setTimeout(() => t.remove(), 8000);
+      }
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  const currentEdits = () => JSON.parse(JSON.stringify(data.edits));
+
+  // ---------------------------------------------------------------- the color list
   const list = $('#cluster-list');
+  let dragFrom = null;
+
   function renderList() {
     list.textContent = '';
-    const items = state.grouping === 'color' ? clusters : textureGroups;
-    items.forEach((c, i) => {
-      const pct = state.grouping === 'color' ? c.percent : c.percent;
+    if (state.grouping === 'texture') {
+      textureGroups.forEach((g, i) => list.append(row({ index: i, rgb: g.rgb, title: cap(g.name), sub: `${g.label} · roughness ${g.roughness}`,
+        pct: g.percent, extra: [] }, false)));
+      return;
+    }
+    groups.forEach(g => {
       const extra = [];
-      if (state.grouping === 'color') {
-        if (c.area_mm2 !== undefined) extra.push(fmtArea(c.area_mm2));
-        if (c.area_mesh !== undefined && data.mesh) extra.push(meshArea(c.area_mesh, data.mesh.unit || 'm'));
-      }
-      const sub = state.grouping === 'color'
-        ? [c.label, c.munsell ? `≈ ${c.munsell}` : null, isAdvanced() && c.stats ? `${c.stats.patches} patches` : null].filter(Boolean).join(' · ')
-        : `roughness ${c.roughness}`;
-      const li = el('li', { class: 'cluster', tabindex: 0, 'data-index': i, role: 'button', 'aria-pressed': String(state.selected === i) },
-        el('span'),
-        el('span', { class: 'swatch', style: `background: rgb(${c.rgb.join(',')})` }),
-        el('span', {}, el('span', { class: 'name', text: c.name ? c.name[0].toUpperCase() + c.name.slice(1) : c.label }),
-          el('span', { class: 'sub', text: sub })),
-        el('span', { class: 'pct' }, `${pct.toFixed(1)} %`, extra.length ? el('small', { text: extra.join(' · ') }) : null));
-      li.classList.toggle('active', state.selected === i);
-      li.addEventListener('click', () => select(i));
-      li.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(i); } });
-      list.appendChild(li);
+      if (g.area_mm2 !== undefined) extra.push(fmtArea(g.area_mm2));
+      if (g.area_mesh !== undefined && data.mesh) extra.push(meshArea(g.area_mesh));
+      const sub = [g.label, g.munsell ? `≈ ${g.munsell}` : null, isAdvanced() && g.stats ? `${g.stats.patches} patches` : null]
+        .filter(Boolean).join(' · ');
+      list.append(row({ index: g.index, rgb: g.rgb, title: cap(g.name), sub, pct: g.percent, extra, hidden: g.hidden,
+        merged: g.members.length > 1 }, true));
     });
+  }
+
+  function row(item, editable) {
+    const li = el('li', { class: 'cluster', tabindex: 0, 'data-index': item.index, role: 'button',
+      'aria-pressed': String(state.selected === item.index), draggable: editable ? 'true' : null,
+      title: editable ? 'Click: highlight · double-click the name: rename · drag onto another color: merge' : null });
+    li.classList.toggle('active', state.selected === item.index);
+    li.classList.toggle('hidden-cluster', !!item.hidden);
+    const eye = editable ? el('button', { class: 'eye', type: 'button', 'aria-label': item.hidden ? 'Show this color' : 'Hide this color',
+      title: item.hidden ? 'Show' : 'Hide' }) : el('span');
+    if (editable) {
+      eye.innerHTML = item.hidden ? EYE_OFF : EYE;
+      eye.addEventListener('click', e => {
+        e.stopPropagation();
+        const ed = currentEdits();
+        ed.hidden = item.hidden ? ed.hidden.filter(i => i !== item.index) : [...ed.hidden, item.index];
+        saveEdits(ed);
+      });
+    }
+    const name = el('span', { class: 'name', text: item.title });
+    const body = el('span', {}, name, el('span', { class: 'sub', text: item.sub }));
+    if (item.merged) {
+      body.append(el('button', { class: 'btn small ghost', type: 'button', text: 'Split', title: 'Undo this merge',
+        onclick: e => {
+          e.stopPropagation();
+          const ed = currentEdits();
+          const g = byIndex.get(item.index);
+          ed.merges = ed.merges.filter(([t, s]) => !(g.members.includes(t) && g.members.includes(s)));
+          saveEdits(ed, 'Merge undone.');
+        } }));
+    }
+    li.append(eye, el('span', { class: 'swatch', style: `background: rgb(${item.rgb.join(',')})` }), body,
+      el('span', { class: 'pct' }, `${item.pct.toFixed(1)} %`, item.extra.length ? el('small', { text: item.extra.join(' · ') }) : null));
+    li.addEventListener('click', () => select(item.index));
+    li.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(item.index); }
+      if (e.key === 'F2' && editable) { e.preventDefault(); rename(item.index, name); }
+    });
+    if (editable) {
+      name.addEventListener('dblclick', e => { e.stopPropagation(); rename(item.index, name); });
+      li.addEventListener('dragstart', e => { dragFrom = item.index; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(item.index)); });
+      li.addEventListener('dragend', () => { dragFrom = null; $$('.cluster.drop-target').forEach(x => x.classList.remove('drop-target')); });
+      li.addEventListener('dragover', e => { if (dragFrom !== null && dragFrom !== item.index) { e.preventDefault(); li.classList.add('drop-target'); } });
+      li.addEventListener('dragleave', () => li.classList.remove('drop-target'));
+      li.addEventListener('drop', e => {
+        e.preventDefault();
+        li.classList.remove('drop-target');
+        const from = dragFrom ?? parseInt(e.dataTransfer.getData('text/plain'), 10);
+        if (from === null || Number.isNaN(from) || from === item.index) return;
+        merge(item.index, from);
+      });
+    }
+    return li;
+  }
+
+  function merge(target, source) {
+    const before = currentEdits();
+    const ed = currentEdits();
+    ed.merges.push([target, source]);
+    const a = byIndex.get(target), b = byIndex.get(source);
+    saveEdits(ed, `Merged ${b.label} into ${a.label}.`, before);
+  }
+
+  function rename(index, nameEl) {
+    const g = byIndex.get(index);
+    const input = el('input', { class: 'rename', type: 'text', value: cap(g.name), 'aria-label': 'Color name', maxlength: 60 });
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = save => {
+      if (done) return;
+      done = true;
+      if (!save) { renderList(); return; }
+      const ed = currentEdits();
+      const v = input.value.trim();
+      if (v && v.toLowerCase() !== (g.auto_name || '').toLowerCase()) ed.names[index] = v; else delete ed.names[index];
+      saveEdits(ed);
+    };
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); e.stopPropagation(); });
+    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('click', e => e.stopPropagation());
   }
 
   function select(i) {
@@ -72,13 +188,19 @@ export async function initResults({ analysisUrl }) {
     redraw();
   }
 
+  function meshArea(v) {
+    const u = (data.mesh && data.mesh.unit) || 'm';
+    return `${v.toPrecision(4)} ${u}²`;
+  }
+
+  // ---------------------------------------------------------------- views
   function redraw() {
     view.render(state.mode, state.selected);
     $$('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === state.mode)));
     renderList();
     drawCharts();
+    renderTables();
   }
-
   $$('[data-view]').forEach(b => b.addEventListener('click', () => { state.mode = b.dataset.view; redraw(); }));
   $('#view-all').addEventListener('click', () => { state.selected = null; if (state.mode === 'original') state.mode = 'highlight'; redraw(); });
 
@@ -90,21 +212,24 @@ export async function initResults({ analysisUrl }) {
       if (state.grouping === 'texture') {
         textureLabels = textureLabels || await loadLabels(data.texture.labels_url);
         view.setLabels(textureLabels, textureGroups);
-      } else view.setLabels(labels, clusters);
+      } else { view.setLabels(labels, data.original_clusters); applyToView(); }
       state.selected = null;
       redraw();
     }));
   }
 
-  // hover read-out
   const tip = $('#hover-tip');
   canvas.addEventListener('mousemove', ev => {
     const [x, y] = view.eventToPixel(ev);
-    const k = view.labelAt(x, y);
-    const items = state.grouping === 'color' ? clusters : textureGroups;
+    const lab = view.labelAt(x, y);
     let text = null;
-    if (k !== null && items[k]) text = `${items[k].display} · ${items[k].percent.toFixed(1)} %`;
-    else {
+    if (state.grouping === 'texture') {
+      if (lab !== null && textureGroups[lab]) text = `${textureGroups[lab].display} · ${textureGroups[lab].percent.toFixed(1)} %`;
+    } else if (lab !== null && byIndex.has(lab)) {
+      const g = byIndex.get(lab);
+      text = `${g.display} · ${g.percent.toFixed(1)} %`;
+    }
+    if (!text) {
       const code = view.labels.data[Math.floor(y) * view.width + Math.floor(x)];
       if (data.exclusion_codes[code]) text = `Not measured: ${data.exclusion_codes[code]}`;
     }
@@ -117,11 +242,11 @@ export async function initResults({ analysisUrl }) {
   });
   canvas.addEventListener('mouseleave', () => { tip.hidden = true; });
   canvas.addEventListener('click', ev => {
-    const k = view.labelAt(...view.eventToPixel(ev));
-    if (k !== null) { state.selected = k; if (state.mode === 'original') state.mode = 'highlight'; redraw(); }
+    const lab = view.labelAt(...view.eventToPixel(ev));
+    if (lab !== null) { state.selected = lab; if (state.mode === 'original') state.mode = 'highlight'; redraw(); }
   });
 
-  // ---------------------------------------------------------------- side cards
+  // ---------------------------------------------------------------- side cards (static)
   const area = $('#area-list');
   const kv = (dt, dd) => { area.append(el('dt', { text: dt }), el('dd', { text: dd })); };
   kv('Measured pixels', fmtInt(data.total));
@@ -132,13 +257,12 @@ export async function initResults({ analysisUrl }) {
     polygons: 'drawn by hand', none: 'whole image' }[o.mode] || '—');
   kv('Image', `${data.image.width} × ${data.image.height} px`);
   if (Object.keys(data.excluded).length) $('#excluded-legend').hidden = false;
-  if (data.scale) $('#area-unit').textContent = 'area from your scale';
+  if (data.scale) $('#area-unit').textContent = 'areas from your scale';
 
   if (data.mesh && data.mesh.area) {
     $('#mesh-card').hidden = false;
-    const u = data.mesh.unit || 'm';
-    $('#mesh-text').textContent = `Total surface of the model: ${meshArea(data.mesh.area, u)}` +
-      (data.mesh.weighted ? ' (texture pixels weighted by the surface they cover).' : '.');
+    $('#mesh-text').textContent = `Total surface of the model: ${meshArea(data.mesh.area)}` +
+      (data.mesh.weighted ? ' (each texture pixel weighted by the surface it covers).' : '.');
   }
 
   if (data.shape) {
@@ -161,54 +285,58 @@ export async function initResults({ analysisUrl }) {
       'Add a scale in step 2 to get sizes in mm and cm².';
   }
 
-  // region statistics (advanced)
-  const rt = $('#regions-table');
-  rt.append(el('thead', {}, el('tr', {}, ...['Color', 'Patches', 'Specks', 'Largest patch', 'Mean patch', 'Spread', 'Pattern']
-    .map((h, i) => el('th', { class: i ? 'num' : '', text: h })))));
-  const tb = el('tbody');
-  clusters.forEach(c => {
-    const s = c.stats || {};
-    tb.append(el('tr', {}, el('td', { text: c.display }), el('td', { class: 'num', text: s.patches }),
-      el('td', { class: 'num', text: s.specks }), el('td', { class: 'num', text: `${s.largest_patch_pct} %` }),
-      el('td', { class: 'num', text: `${fmtInt(s.mean_patch_px)} px` }), el('td', { class: 'num', text: s.spread }),
-      el('td', { text: s.pattern })));
-  });
-  rt.append(tb);
+  // ---------------------------------------------------------------- tables (follow the edits)
+  function renderTables() {
+    const rt = $('#regions-table');
+    rt.textContent = '';
+    rt.append(el('thead', {}, el('tr', {}, ...['Color', 'Patches', 'Specks', 'Largest patch', 'Mean patch', 'Spread', 'Pattern']
+      .map((h, i) => el('th', { class: i ? 'num' : '', text: h })))));
+    const tb = el('tbody');
+    groups.forEach(g => {
+      const s = g.stats || {};
+      tb.append(el('tr', {}, el('td', { text: g.display }), el('td', { class: 'num', text: s.patches }),
+        el('td', { class: 'num', text: s.specks }), el('td', { class: 'num', text: `${s.largest_patch_pct} %` }),
+        el('td', { class: 'num', text: `${fmtInt(s.mean_patch_px || 0)} px` }), el('td', { class: 'num', text: s.spread }),
+        el('td', { text: s.pattern })));
+    });
+    rt.append(tb);
 
-  // texture cross table
-  if (data.texture) {
+    if (!data.texture) return;
     $('#texture-card').hidden = false;
     const tt = $('#texture-table');
-    const groups = data.texture.groups;
+    tt.textContent = '';
+    const tg = data.texture.groups;
     tt.append(el('thead', {}, el('tr', {}, el('th', { text: 'Color' }),
-      ...groups.map(g => el('th', { class: 'num', text: `${g.label} ${g.name}` })), el('th', { class: 'num', text: 'All' }))));
+      ...tg.map(g => el('th', { class: 'num', text: `${g.label} ${g.name}` })), el('th', { class: 'num', text: 'All' }))));
     const body = el('tbody');
     const cross = data.texture.cross_pixels;
-    const total = cross.flat().reduce((a, b) => a + b, 0) || 1;
-    clusters.forEach((c, i) => {
-      const row = cross[i] || [];
-      const rs = row.reduce((a, b) => a + b, 0) || 1;
-      body.append(el('tr', {}, el('td', { text: c.display }),
-        ...row.map(v => el('td', { class: 'num', text: `${(100 * v / rs).toFixed(1)} %` })),
+    const total = Object.values(cross).flat().reduce((a, b) => a + b, 0) || 1;
+    groups.forEach(g => {
+      const r = cross[String(g.index)] || [];
+      const rs = r.reduce((a, b) => a + b, 0) || 1;
+      body.append(el('tr', {}, el('td', { text: g.display }),
+        ...r.map(v => el('td', { class: 'num', text: `${(100 * v / rs).toFixed(1)} %` })),
         el('td', { class: 'num', text: `${(100 * rs / total).toFixed(1)} %` })));
     });
-    const colTotals = groups.map((_, j) => cross.reduce((a, r) => a + (r[j] || 0), 0));
+    const colTotals = tg.map((_, j) => Object.values(cross).reduce((a, r) => a + (r[j] || 0), 0));
     body.append(el('tr', {}, el('td', { text: 'All colors' }),
       ...colTotals.map(v => el('td', { class: 'num', text: `${(100 * v / total).toFixed(1)} %` })), el('td', { class: 'num', text: '100 %' })));
     tt.append(body);
-    tt.parentElement.append(el('p', { class: 'small muted', text: 'Rows: share of each color in each texture group. Last row and column: share of the measured area.' }));
   }
 
   // ---------------------------------------------------------------- charts
   const opts = { pointSize: data.params.point_size, sizeMode: data.params.size_mode };
   let shareKind = 'pie';
   function drawCharts() {
-    const items = clusters;
+    const items = groups;
     if (shareKind === 'pie') pieChart($('#chart-share'), items, { showLabels: data.params.pie_show_labels });
     else barChart($('#chart-share'), items);
+    // hulls per (merged) cluster: relabel the bins through the remap
+    const bins = { ...data.bins, k: data.bins.k.map(c => data.remap[c]) };
     const hl = state.grouping === 'color' ? state.selected : null;
-    abChart($('#chart-ab'), data.bins, clusters, { ...opts, highlight: hl });
-    achroChart($('#chart-achro'), data.bins, clusters, { ...opts, highlight: hl });
+    const named = []; groups.forEach(g => { named[g.index] = g; });
+    abChart($('#chart-ab'), bins, named, { ...opts, highlight: hl });
+    achroChart($('#chart-achro'), bins, named, { ...opts, highlight: hl });
   }
   $$('[data-share]').forEach(b => b.addEventListener('click', () => {
     shareKind = b.dataset.share;
@@ -224,5 +352,5 @@ export async function initResults({ analysisUrl }) {
 
   status.textContent = `${data.preview.width} × ${data.preview.height} px view · percentages from all ${fmtInt(data.total)} measured pixels`;
   redraw();
-  window.flacaResults = { view, state, data, redraw };
+  window.flacaResults = { view, state, get data() { return data; }, redraw, merge };
 }
