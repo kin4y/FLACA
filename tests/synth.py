@@ -178,8 +178,8 @@ def plaster_photo(w=480, h=360, seed=5):
     return _camera(img, rng, blur_sigma=0.5, luma_noise=3.0, chroma_noise=1.5)
 
 
-def wall_photo_crop(media_path="media/sc2.jpg"):
-    """A real wall-painting photo, cropped from the polygon cutter screenshot."""
+def wall_photo_crop(media_path="media/wall_painting_source.jpg"):
+    """A real wall-painting photo, cropped from a screenshot of the pre-v2 polygon cutter."""
     from PIL import Image
     with Image.open(media_path) as im:
         return np.array(im.convert("RGB").crop((1705, 352, 2255, 1205)))

@@ -1,6 +1,6 @@
 # TODO (v2 redesign)
 
-Phases 0–5 are done and committed. What is left:
+All phases of `REDESIGN_PLAN.md` (0–6) are done and committed. What is still open is at the end.
 
 ## Phase 4: UI redesign (done)
 - [x] Home links and old URLs: `/annotator`, `/mesh_upload` and `/view_mesh/...` redirect to the new pages
@@ -32,27 +32,28 @@ Phases 0–5 are done and committed. What is left:
       to 618 px), and the JSON carries the exact outline mask for automatic and smart outlines. New:
       `POST /api/v1/analyses/reproduce` and "Repeat an earlier analysis" in step 2 (Advanced).
 
-## Phase 6: hosting, cleanup, documentation
-- [ ] Dockerfile (aarch64):
-  - optional `onnxruntime`
-  - model files in a volume (`FLACA_MODELS_DIR`)
-  - a `FLACA_GIT_HASH` build argument
-- [ ] Pin the `requirements.txt` additions (`jinja2`), add `requirements-optional.txt`
-      (`onnxruntime`), and check that aarch64 wheels exist for every dependency
-      (`pip download --platform manylinux2014_aarch64 --python-version 3.13 --only-binary=:all:`).
-- [ ] README:
-  - a user guide for each tool
-  - an "Advanced" section that explains every parameter
-  - Oracle Cloud Always Free hosting instructions
-  - changed defaults: L_thresh/C_thresh are now 10/6 instead of 30/0.1 (median 0.2 pp,
-    worst 3.4 pp on the golden images)
-  - the working-resolution deviation (color statistics stay at full resolution, see the
-    study in the README)
-  - Munsell data provenance
-  - new screenshots in `media/`
-- [ ] Final check: all tests green, benchmark targets met, every route opened with the
-      token gate on. Then write the summary for the user.
+## Phase 6: hosting, cleanup, documentation (done)
+- [x] Dockerfile (aarch64): optional `onnxruntime` (`--build-arg WITH_SMART=1`), model files in a volume
+      (`FLACA_MODELS_DIR=/home/user/models`), `FLACA_GIT_HASH` build argument, proxy headers trusted (secure
+      token cookie behind HTTPS). Built and run on linux/arm64: all non-browser tests pass in the image, smart
+      selection downloads into the volume and runs.
+- [x] `jinja2` pinned, `requirements-optional.txt` (`onnxruntime`), Playwright in `requirements-dev.txt`.
+      All 53 packages have aarch64 wheels for Python 3.13. `--platform manylinux2014_aarch64` alone is too
+      strict (numpy ≥ 2.3 publishes `manylinux_2_28` wheels only); the README gives the command with both tags.
+- [x] README: a user guide for each tool, every parameter, the method, what changed in v2 (thresholds,
+      working resolution, 3D areas), Munsell provenance, Oracle Cloud Always Free and Hugging Face hosting,
+      settings, development, benchmark; new screenshots in `media/` (`tools/make_screenshots.py`).
+- [x] Final check: `tests/test_all_routes.py` opens all 69 routes with the token gate on (and fails if a
+      route is left out) and checks that every route is refused without the token; 164 tests pass; the speed
+      and memory targets are met on the benchmark machines (see the README).
 
-## Ideas (not in the plan)
-- A seed-stability indicator for k-means: results can shift when the input changes slightly.
-- Optional conversion of embedded ICC profiles (e.g. Display P3) to sRGB.
+## Open
+- Measure on an actual Oracle Ampere A1 VM. The README's numbers come from an Apple M1 and from the Linux ARM
+  image on it (12 MP upload to results: 1.4 s and 1.7 s). The A1's cores are slower, so expect about 3 s
+  there, at the limit of the < 3 s target.
+- The effect of the new default thresholds quoted in the previous TODO (median 0.2 pp, worst 3.4 pp) could not
+  be reproduced. The README gives the re-measured numbers: median 0.11 pp, worst 1.42 pp with the old web
+  form's settings; up to 9.7 pp in one of 18 golden cases with other settings.
+- Ideas (not in the plan):
+  - A seed-stability indicator for k-means: results can shift when the input changes slightly.
+  - Optional conversion of embedded ICC profiles (e.g. Display P3) to sRGB.

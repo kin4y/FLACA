@@ -1,0 +1,6 @@
+# Optional extras (not needed to run FLACA).
+
+# "Smart select": click-to-segment with MobileSAM (ONNX, CPU). Without it the
+# feature is hidden. The model files (about 45 MB) are downloaded on first use
+# into FLACA_MODELS_DIR, see flaca/smart.py.
+onnxruntime==1.31.0

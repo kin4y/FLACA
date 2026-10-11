@@ -80,6 +80,10 @@ class TokenMiddleware(BaseHTTPMiddleware):
         if _valid(request.cookies.get(COOKIE_NAME)):
             return await call_next(request)
 
+        if request.url.path.startswith(("/api/", "/annotator/")):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"error": "unauthorized", "message": "Access required: please open FLACA with "
+                                 "the link (and access token) you received."}, status_code=401)
         return HTMLResponse(DENIED_PAGE, status_code=401)
 
 

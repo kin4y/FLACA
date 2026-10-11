@@ -22,18 +22,27 @@ CACHE = os.path.join(ROOT, ".bench_cache")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 
-def bench_image(mp):
-    """Path of a cached procedural sherd photo of about `mp` megapixels (4:3, JPEG q92)."""
+def _make_image(path, w, h):
     from PIL import Image
     sys.path.insert(0, os.path.join(ROOT, "tests"))
     import synth
+    rgb, _ = synth.sherd_photo(w, h, seed=21)
+    Image.fromarray(rgb).save(path, quality=92)
+
+
+def bench_image(mp):
+    """Path of a cached procedural sherd photo of about `mp` megapixels (4:3, JPEG q92)."""
     w = int(round((mp * 1e6 * 4 / 3) ** 0.5))
     h = int(round(w * 3 / 4))
     path = os.path.join(CACHE, f"sherd_{w}x{h}.jpg")
     if not os.path.exists(path):
+        # in a child process: generating the photo needs more memory than analyzing it,
+        # and would otherwise count in this process's peak memory
+        import multiprocessing
         os.makedirs(CACHE, exist_ok=True)
-        rgb, _ = synth.sherd_photo(w, h, seed=21)
-        Image.fromarray(rgb).save(path, quality=92)
+        p = multiprocessing.get_context("spawn").Process(target=_make_image, args=(path, w, h))
+        p.start()
+        p.join()
     return path
 
 

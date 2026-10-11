@@ -12,6 +12,8 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 os.environ.setdefault("MPLBACKEND", "Agg")
+# The tests cover every tool, whatever the deployment switched off (the Docker image hides the 3D tool)
+os.environ["FLACA_ENABLE_MESH"] = "1"
 # The app resolves its runtime folders relative to the working directory
 os.chdir(ROOT)
 

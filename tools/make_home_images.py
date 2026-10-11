@@ -55,7 +55,7 @@ def measure():
 
 
 def mark():
-    wall = synth.wall_photo_crop(os.path.join(ROOT, "media", "sc2.jpg"))
+    wall = synth.wall_photo_crop(os.path.join(ROOT, "media", "wall_painting_source.jpg"))
     lab = image_lab(wall)
     dist = distance_map(lab, (110, 150, 165))
     mask = dist < 22

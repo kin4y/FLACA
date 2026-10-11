@@ -30,7 +30,7 @@ def write_images():
     Image.fromarray(synth.noise_stains()).save(os.path.join(DATA_DIR, "noise_stains.png"))
     sherd, _ = synth.sherd_photo()
     Image.fromarray(sherd).save(os.path.join(DATA_DIR, "sherd_photo.jpg"), quality=90)
-    wall = synth.wall_photo_crop(os.path.join(ROOT, "media", "sc2.jpg"))
+    wall = synth.wall_photo_crop(os.path.join(ROOT, "media", "wall_painting_source.jpg"))
     Image.fromarray(wall).save(os.path.join(DATA_DIR, "wall_photo.png"))
     poly = [(60, 90), (300, 40), (480, 150), (510, 420), (430, 700), (220, 800), (70, 620), (30, 330)]
     cut = synth.cut_with_polygon(wall, poly, background=(255, 0, 0), alpha=True)
