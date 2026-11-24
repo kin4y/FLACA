@@ -32,3 +32,8 @@ sam2_b.pt
 
 # macOS
 .DS_Store
+
+# Condition model pipeline: datasets, sampled pixels, trained models
+/damage_model/data/
+/damage_model/cache/
+/damage_model/models/

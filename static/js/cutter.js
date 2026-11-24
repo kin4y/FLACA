@@ -54,7 +54,7 @@ async function loadUpload(u) {
   const polys = (u.outline && u.outline.polygons) || [];
   if (polys.length) editor.setPolygons(polys);
   else editor.onChange(editor);
-  ['btn-auto', 'btn-new', 'btn-fit', 'btn-analyze', 'btn-png-alpha', 'btn-png-flat'].forEach(id => { $(id).disabled = false; });
+  ['btn-auto', 'btn-new', 'btn-fit', 'btn-analyze', 'btn-annotate', 'btn-png-alpha', 'btn-png-flat'].forEach(id => { $(id).disabled = false; });
   history.replaceState(null, '', `/cut?upload=${u.id}${page.back ? '&back=check' : ''}`);
 }
 
@@ -92,6 +92,10 @@ async function saveOutline() {
 
 $('btn-analyze').addEventListener('click', () => withButton($('btn-analyze'), async () => {
   try { await saveOutline(); location.href = `/color/check/${up.id}`; } catch (e) { toast(e.message, 'error'); }
+}));
+
+$('btn-annotate').addEventListener('click', () => withButton($('btn-annotate'), async () => {
+  try { await saveOutline(); location.href = `/annotate?upload=${up.id}`; } catch (e) { toast(e.message, 'error'); }
 }));
 
 async function exportPng(alpha, btn) {

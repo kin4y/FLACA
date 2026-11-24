@@ -88,6 +88,7 @@ def test_every_route_with_the_token(app_module, gated):
     S("POST", "/api/v1/smart/download", json={})
     S("POST", f"/api/v1/uploads/{uid}/smart", json={"points": [[120, 90, 1]]}, ok=(200, 409))
     S("PUT", f"/api/v1/uploads/{uid}/outline", json={"mode": "polygons", "polygons": [SQUARE]})
+    S("POST", f"/api/v1/annotator/from_upload/{uid}")
     S("PUT", f"/api/v1/uploads/{uid}/outline", json={"mode": "auto"})
 
     # the cutter

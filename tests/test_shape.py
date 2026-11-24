@@ -8,6 +8,7 @@ from flaca.params import ColorParams
 from flaca.pipeline import analyze_picture
 from flaca.regions import EDGE, GLARE, majority_smooth, region_stats, superpixels
 from flaca.shape import detect_object, shape_descriptors
+from conftest import png_bytes
 
 
 def iou(a, b):
@@ -176,3 +177,23 @@ def test_annotator_reports_object_percentages(client, small_photo_png):
     layer = client.post("/annotator/save", json={"sid": sid, "name": "Body"}).json()["layers"]["Body"]
     assert layer["object_pct"] > layer["total_pct"]
     assert layer["subs"][0]["pct_object"] == pytest.approx(layer["object_pct"])
+
+
+def test_annotator_opens_a_cut_out(client):
+    img = np.full((600, 800, 3), 240, np.uint8)
+    img[150:450, 200:600] = (160, 60, 40)
+    uid = client.post("/api/v1/uploads", files={"file": ("t.png", png_bytes(img), "image/png")}).json()["id"]
+    client.put(f"/api/v1/uploads/{uid}/outline",
+               json={"mode": "polygons", "polygons": [[[200, 150], [600, 150], [600, 450], [200, 450]]]})
+    r = client.post(f"/api/v1/annotator/from_upload/{uid}").json()
+    assert r["object"]["message"] == "Outline from the cutter"
+    assert r["object"]["percent_of_image"] == pytest.approx(25, abs=0.5)
+
+    # a transparent PNG: the visible pixels are the object
+    rgba = np.dstack([img, np.zeros(img.shape[:2], np.uint8)])
+    rgba[100:300, 100:300, 3] = 255
+    uid = client.post("/api/v1/uploads", files={"file": ("a.png", png_bytes(rgba), "image/png")}).json()["id"]
+    r = client.post(f"/api/v1/annotator/from_upload/{uid}").json()
+    assert r["object"]["percent_of_image"] == pytest.approx(200 * 200 / (800 * 600) * 100, abs=0.5)
+
+    assert client.post("/api/v1/annotator/from_upload/expired").status_code == 410

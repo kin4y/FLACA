@@ -456,7 +456,8 @@ async function start(r, { adjs = null, layers = null } = {}) {
   compose();
   fit();
   refresh();
-  if (r.object && r.object.found) toast(`Object found (${r.object.percent_of_image.toFixed(0)} % of the image): percentages are also given relative to it.`);
+  if (r.object && r.object.found && r.object.message === 'Outline from the cutter') toast(`Using your outline from the cutter (${r.object.percent_of_image.toFixed(0)} % of the image): percentages are also given relative to it.`);
+  else if (r.object && r.object.found) toast(`Object found (${r.object.percent_of_image.toFixed(0)} % of the image): percentages are also given relative to it.`);
 }
 
 function expire(message) {
@@ -482,6 +483,15 @@ async function openImage(file) {
     const r = await upload(`${API}/upload`, fd, p => busy(p < 1 ? `Uploading… ${Math.round(p * 100)} %` : 'Looking for the object…', 0));
     await start(r);
   } catch (e) { handleError(e); } finally { idle(); }
+}
+
+// Opened from the cutter (/annotate?upload=<id>): start on that photo, with its outline as the object
+const fromUpload = new URLSearchParams(location.search).get('upload');
+if (fromUpload) {
+  history.replaceState(null, '', location.pathname);
+  busy('Opening the cut-out…', 0);
+  api(`${API}/from_upload/${encodeURIComponent(fromUpload)}`, { method: 'POST' })
+    .then(r => start(r)).catch(handleError).finally(idle);
 }
 
 $('btn-open').addEventListener('click', () => $('file-input').click());

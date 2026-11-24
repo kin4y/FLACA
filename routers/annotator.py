@@ -20,13 +20,14 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
+from PIL import Image
 from pydantic import BaseModel
 
 from flaca.annotate import (ADJ_SPECS, MAX_PREVIEW_TOL, AdjustCache, clean_adjustments, composite, distance_png,
                             hex_to_rgb, layer_bits_png, mask_thumbnail, render_views, sample_color, select,
                             working_copy)
 from flaca.color import analyze_histogram, color_histogram, rgb_hex
-from flaca.io import ImageLoadError, encode_jpeg, encode_png, open_image
+from flaca.io import ImageLoadError, encode_jpeg, encode_png, open_image, resize_mask
 from flaca.names import name_clusters
 from flaca.params import DEFAULTS, ColorParams, ParamError
 from flaca.report import annotator_pdf
@@ -262,6 +263,29 @@ def upload(file: UploadFile = File(...)):
     except ImageLoadError as e:
         return JSONResponse({"error": "bad_image", "message": str(e)}, 400)
     sess = new_session(arr, filename=(file.filename or "")[:120])
+    return session_reply(sess)
+
+
+@api.post("/from_upload/{uid}")
+def from_upload(uid: str):
+    """Starts a session on an upload from the cutter or color analysis; its outline becomes the object."""
+    from routers.uploads import get_picture, get_upload, object_mask
+    upl = get_upload(uid)
+    with cpu_slot():
+        pic = get_picture(upl)
+        arr = working_copy(Image.fromarray(pic.rgb))
+        size = (arr.shape[1], arr.shape[0])
+        mask = object_mask(upl)
+        if pic.alpha is not None:
+            # a transparent cut-out: only the visible pixels are the object
+            mask = pic.valid if mask is None else (resize_mask(mask, pic.size) & pic.valid)
+        if mask is not None:
+            mask = resize_mask(mask, size)
+    if mask is None or not mask.any():
+        sess = new_session(arr, filename=upl.get("filename", ""))
+    else:
+        sess = new_session(arr, filename=upl.get("filename", ""), detect=False, object_mask=mask,
+                           object_message="Outline from the cutter")
     return session_reply(sess)
 
 
