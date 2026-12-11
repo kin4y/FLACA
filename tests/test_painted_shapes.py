@@ -199,8 +199,8 @@ def test_band_outlines_follow_the_warm_paint(res, sres, ciel):
 
 
 def test_scallop_outlines_follow_the_yellow_paint(res, sres, ciel):
-    a, b = ciel[..., 1], ciel[..., 2]
-    yellow = _family_mask(ciel, sres.wall_mask, "warm") & (b > painted_shapes.YELLOW_BSTAR_MIN)
+    bands = scene._painted_bands(ciel, sres.wall_mask)
+    yellow = painted_shapes._scallop_family(ciel, sres.wall_mask, bands)
     for s in [x for x in res if x.type == TYPE_SCALLOP]:
         within, paint = _contour_on_the_paint(s.contour, yellow)
         assert within >= 0.90, (within, paint)

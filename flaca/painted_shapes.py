@@ -12,10 +12,13 @@ so every outline lies on the boundary between paint and plaster:
    the band's rows, closed 3x3 over the worn speckles. Flaking can split
    a band in two (the red band has a flaking gap near the right side),
    so up to the two largest connected components become contours.
-2. Scallops. The yellow scallop zone (the condition step's "yellow band"
-   region) holds a row of scallop lobes. The mask is the yellow family
-   (warm paint with b* > 18) in the zone, closed over the flaking; one
-   contour per connected component large enough to be a lobe.
+2. Scallops. The scallop zone (the rows below the red band, the
+   condition step's "yellow band" row range) holds a row of scallop
+   lobes. The mask is the scallop paint family - warm yellow paint,
+   a* > 1.5 and b* > 18, which includes the saturated scallop yellow
+   (a* ~2, b* ~20) that the warm band family's b*/a* < 8 rule drops -
+   in the zone, closed over the flaking; one contour per connected
+   component large enough to be a lobe.
 3. Figures. The condition step's "ochre/blue figures" region holds the
    remaining paint. The mask is the figure family (blue and blue-green
    paint, the scene's green family, plus ochre - warm paint with
@@ -58,7 +61,10 @@ TYPE_COLORS = {
 }
 
 # paint families, in shadow-corrected CIELab (a*, b*), reusing the scene's
-YELLOW_BSTAR_MIN = 18.0   # yellow family: warm paint with b* above this
+SCALLOP_ASTAR_MIN = 1.5  # scallop family: redness (cream/buff plaster is a* <= 1.5)
+YELLOW_BSTAR_MIN = 18.0  # ... plus strong yellowness (plaster b* stays <= 17);
+                          # includes the saturated scallop yellow (a* ~2,
+                          # b* ~20) the warm band family's b*/a* < 8 rule drops
 OCHRE_BSTAR_MIN = 15.0    # ochre family: warm paint with b* above this
 
 # masks (structuring-element sizes, px)
@@ -145,13 +151,13 @@ def _keep_components(mask, min_area, min_fraction=0.0, max_n=None):
 # The four shape families
 # --------------------------------------------------------------------------------------
 
-def _band_masks(ciel, wm):
+def _band_masks(bands, ciel, wm):
     """[(family, mask)]: each painted band's paint-family pixels within the
     band's rows, wall only, closed 3x3."""
     h, w = wm.shape[:2]
     a, b = ciel[..., 1], ciel[..., 2]
     out = []
-    for family, y0, y1 in scene._painted_bands(ciel, wm):
+    for family, y0, y1 in bands:
         fam = scene._band_family_mask(a, b, family)
         m = np.zeros((h, w), bool)
         m[y0:y1, :] = True
@@ -161,13 +167,26 @@ def _band_masks(ciel, wm):
     return out
 
 
-def _scallop_mask(ciel, regions, shape):
-    """The yellow family (warm paint with b* > 18) in the scallop zone,
-    closed over the flaking."""
+def _scallop_family(ciel, wm, bands):
+    """(h, w) bool: the scallop paint family (a* > 1.5 and b* > 18 -
+    warm yellow paint, saturated scallop yellow included, plaster out)
+    in the rows below the red band (the condition step's yellow-zone
+    row range), wall only. No closing."""
     a, b = ciel[..., 1], ciel[..., 2]
-    zone = _zone(regions, condition.REGION_NAMES[2], shape)
-    yellow = scene._band_family_mask(a, b, "warm") & (b > YELLOW_BSTAR_MIN) & zone
-    return binary_closing(yellow, structure=np.ones((SCALLOP_CLOSE, SCALLOP_CLOSE)))
+    warm = [x for x in bands if x[0] == "warm"]
+    if not warm:
+        return np.zeros(wm.shape, bool)
+    h = wm.shape[0]
+    y1r = warm[0][2]
+    rowm = np.zeros(wm.shape, bool)
+    rowm[y1r:min(h, y1r + int(condition.YELLOW_ZONE_FRAC * h)), :] = True
+    return (a > SCALLOP_ASTAR_MIN) & (b > YELLOW_BSTAR_MIN) & rowm & wm
+
+
+def _scallop_mask(ciel, wm, bands):
+    """The scallop family in the scallop zone, closed over the flaking."""
+    return binary_closing(_scallop_family(ciel, wm, bands),
+                          structure=np.ones((SCALLOP_CLOSE, SCALLOP_CLOSE)))
 
 
 def _figure_mask(ciel, regions, shape):
@@ -223,16 +242,17 @@ def painted_shapes(rgb, scene_res: Optional[SceneResult] = None) -> List[Painted
     _, ciel = condition.feature_grid(rgb)
     wm = scene_res.wall_mask
     wall_px = max(1, int(wm.sum()))
+    bands = scene._painted_bands(ciel, wm)
     regions = condition.paint_regions(ciel, wm)
     shapes: List[PaintedShape] = []
 
     # (1) bands: up to two contours per band (flaking can split one in two)
-    for family, m in _band_masks(ciel, wm):
+    for family, m in _band_masks(bands, ciel, wm):
         kept = _keep_components(m, CC_MIN * wall_px, CC_FRACTION, MAX_CC_PER_BAND)
         shapes.extend(_contour_shapes(kept, TYPE_BAND, band=family))
 
     # (2) scallops: one contour per lobe above the floor
-    shapes.extend(_contour_shapes(_keep_components(_scallop_mask(ciel, regions, wm.shape),
+    shapes.extend(_contour_shapes(_keep_components(_scallop_mask(ciel, wm, bands),
                                                    SCALLOP_MIN * wall_px), TYPE_SCALLOP))
 
     # (3) figures: one contour per figure above the floor

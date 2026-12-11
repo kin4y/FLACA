@@ -65,15 +65,16 @@ def reference_masks(rgb, scene_res):
     famg = scene._band_family_mask(a, b, "green")
     regions = condition.paint_regions(ciel, wm)
     zone = {name: mask for name, mask, _f in regions}
+    bands = scene._painted_bands(ciel, wm)
     out = {"bands": {}, "scallop": None, "figure": None, "stucco": []}
-    for family, y0, y1 in scene._painted_bands(ciel, wm):
+    for family, y0, y1 in bands:
         fam = famw if family == "warm" else famg
         m = np.zeros_like(wm)
         m[y0:y1, :] = True
         m &= wm & fam
         out["bands"].setdefault(family, []).append((y0, y1, m))
-    zy = zone[condition.REGION_NAMES[2]]
-    out["scallop"] = famw & (b > painted_shapes.YELLOW_BSTAR_MIN) & zy
+    # the raw (unclosed) scallop family, as flaca.painted_shapes defines it
+    out["scallop"] = painted_shapes._scallop_family(ciel, wm, bands)
     zf = zone[condition.REGION_NAMES[3]]
     out["figure"] = (famg | (famw & (b >= painted_shapes.OCHRE_BSTAR_MIN))) & zf
     for r in scene_res.regions:
