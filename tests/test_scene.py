@@ -94,6 +94,19 @@ def _no_moss(res):
             f"class {c.label} is named {c.name!r}"
 
 
+def _class_masks_match_counts(res):
+    """class_labels == c.index must select exactly c.count pixels for every
+    class (guards the renumbering in scene_map: a wrong permutation leaves
+    the reported percentages right but the map painted with the wrong
+    colours)."""
+    total = 0
+    for c in res.classes:
+        n = int((res.class_labels == c.index).sum())
+        assert n == c.count, f"{c.label}: mask has {n} px, class count {c.count}"
+        total += n
+    assert total == res.class_labels.size
+
+
 def _plaster_spread(img, box):
     """90-10 percentile spread of the plaster's L*, photo vs corrected."""
     lab = scene.lab_cv2(img)
@@ -235,6 +248,7 @@ def test_fallback_recovers_regions_and_colours():
     assert res.labels.shape == (SIZE, SIZE)
     assert res.k in scene.K_CANDIDATES
     assert set(np.unique(res.labels)) == set(range(res.k))
+    _class_masks_match_counts(res)
     # the two paint bands are each mostly one scene region
     for interior in (RED_INTERIOR, BG_INTERIOR):
         vals, cnts = np.unique(res.labels[interior], return_counts=True)
@@ -310,6 +324,7 @@ def test_dino_scene_is_valid(dino_scene):
     assert res.k in scene.K_CANDIDATES
     assert res.labels.shape == (SIZE, SIZE)
     assert set(np.unique(res.labels)) == set(range(res.k))
+    _class_masks_match_counts(res)
     assert len(res.regions) == res.k
     assert all(r["percent"] > 0 for r in res.regions)
     assert abs(sum(r["percent"] for r in res.regions) - 100.0) < 0.5

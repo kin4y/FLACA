@@ -510,8 +510,13 @@ def scene_map(rgb, seed=SEED):
                         key=lambda c: (-c.wall_count, -c.count))
     excluded = sorted([c for c in classes if c.excluded], key=lambda c: -c.count)
     ordered = wall_first + excluded
+    # remap[position] = old index; class_id holds old indices, so the
+    # remapped grid needs the INVERSE permutation (applying remap itself
+    # scrambles every class that is not a fixed point of the order swap)
     remap = np.array([c.index for c in ordered], np.int32)
-    class_id = remap[class_id]
+    inv = np.empty_like(remap)
+    inv[remap] = np.arange(len(remap), dtype=np.int32)
+    class_id = inv[class_id]
     for i, c in enumerate(ordered):
         c.index = i
         c.label = f"C{i + 1}"
