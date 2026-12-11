@@ -118,12 +118,11 @@ def save_maps(res, out, dw, dh):
              f"Scene-aware color classes ({res.model}, k={res.k}), % of the wall")
 
     cmap = np.zeros((dh, dw, 3), np.uint8)
-    cmap_img = Image.fromarray(cmap)
     from PIL import ImageDraw
-    draw = ImageDraw.Draw(cmap_img)
     tab = plt.get_cmap("tab20")
     j = 0
     legend = []
+    label_pts = []
     for r in res.regions:
         color = (128, 128, 128) if r["excluded"] else tuple(int(v * 255) for v in tab(j % 20)[:3])
         if not r["excluded"]:
@@ -133,10 +132,15 @@ def save_maps(res, out, dw, dh):
         legend.append((f"{label} {r['percent']:.1f} %", color))
         ys, xs = np.where(res.labels == r["id"])
         if len(ys):
-            cy, cx = int(ys.mean()), int(xs.mean())
-            bright = sum(color) / 3 > 140
-            draw.text((cx - draw.textlength(label) / 2, cy - 6), label,
-                      fill=(10, 10, 10) if bright else (245, 245, 245))
+            label_pts.append((label, int(xs.mean()), int(ys.mean()), color))
+    # the PIL image is made AFTER the map is fully filled:
+    # Image.fromarray copies the buffer
+    cmap_img = Image.fromarray(cmap)
+    draw = ImageDraw.Draw(cmap_img)
+    for label, cx, cy, color in label_pts:
+        bright = sum(color) / 3 > 140
+        draw.text((cx - draw.textlength(label) / 2, cy - 6), label,
+                  fill=(10, 10, 10) if bright else (245, 245, 245))
     save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
              f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted")
 
