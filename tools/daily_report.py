@@ -1,11 +1,11 @@
 """Daily report on one photo: what FLACA's current best analysis makes of it.
 
-    python tools/daily_report.py --image wall.jpg --out report_dir/ [--models /lab/models/damage_model]
+    python tools/daily_report.py --image wall.jpg --out report_dir/
 
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
   02_colors.png      the color classes (FLACA's k-means) as a map with a legend
-  03_condition.png   the condition map (damage_model), when a trained model is available
+  03_condition.png   the condition map (none in the baseline: there is no method for it yet)
   04_shapes.png      outlines of the color regions on the photo
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   report.pdf         all of it in FLACA's report style, with the shares per class
@@ -72,26 +72,10 @@ def color_classes(path, k):
     return an, time.perf_counter() - t0
 
 
-def condition(models_dir, rgb):
-    """damage_model's class map, or None with the reason."""
-    try:
-        from damage_model import config as dm_config
-        from damage_model.model import classify
-        import joblib
-    except Exception as e:  # noqa: BLE001
-        return None, f"damage_model not importable: {e}"
-    for name in ("condition_v1", "condition_v2", "binary_v1"):
-        d = Path(models_dir) / name
-        if (d / "forest.joblib").exists():
-            try:
-                info = json.loads((d / "model.json").read_text())
-                classes = info.get("classes") or dm_config.CLASSES
-                forest = joblib.load(d / "forest.joblib")
-                labels, small = classify(forest, rgb)
-                return (name, classes, labels, small), ""
-            except Exception as e:  # noqa: BLE001
-                return None, f"{name} did not run: {type(e).__name__}: {e}"
-    return None, f"no trained forest model in {models_dir}"
+def condition(rgb):
+    """The condition map (intact paint, loss, moss, stains, dark and white patches). None with the reason until
+    there is a method for it."""
+    return None, "no condition method yet"
 
 
 CONDITION_COLORS = {"intact": (40, 40, 40), "loss": (255, 200, 0), "damaged": (255, 200, 0), "crack": (220, 30, 30),
@@ -104,12 +88,11 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--k", type=int, default=8)
-    ap.add_argument("--models", default=os.environ.get("FLACA_DAMAGE_MODELS", "/lab/models/damage_model"))
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
-    metrics = {"engine": "baseline 2026-12-11 (FLACA v2 k-means + damage_model forest)", "image": Path(args.image).name}
+    metrics = {"engine": "baseline 2026-12-11 (FLACA v2 k-means color classes)", "image": Path(args.image).name}
 
     an, t_colors = color_classes(args.image, args.k)
     W, H = an.size
@@ -132,7 +115,7 @@ def main():
 
     # 03 condition
     t0 = time.perf_counter()
-    cond, why = condition(args.models, an.picture.rgb)
+    cond, why = condition(an.picture.rgb)
     if cond:
         name, classes, clab, small = cond
         cl = np.asarray(Image.fromarray(clab.astype(np.uint8)).resize((dw, dh), Image.NEAREST))
@@ -187,9 +170,9 @@ def main():
     pdf.heading(f"Daily report · {time.strftime('%Y-%m-%d')}")
     pdf.para(f"Photo: {metrics['image']} ({W} x {H} px). Engine: {metrics['engine']}. "
              f"Run time {metrics['seconds_total']} s, peak memory {metrics['peak_memory_mb']:.0f} MB.")
-    pdf.para("Color classes come from FLACA's k-means on CIELab a*/b*; the condition map from damage_model's "
-             "pixel forest; the shapes are the outlines of the color-class regions; the geometry page shows only "
-             "a lightness-based illumination estimate so far.")
+    pdf.para("Color classes come from FLACA's k-means on CIELab a*/b*. There is no condition map yet. The shapes "
+             "are the outlines of the color-class regions. The geometry page shows only a lightness-based "
+             "illumination estimate so far.")
     for f, title in (("01_original.jpg", "Photo"), ("02_colors.png", "Color classes"),
                      ("03_condition.png", "Condition"), ("04_shapes.png", "Shapes"),
                      ("05_geometry.png", "Geometry and illumination")):
