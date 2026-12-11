@@ -13,7 +13,9 @@ cream-plaster wall with
 painted_shapes must find exactly 2 band, 3 scallop and 2 figure shapes plus
 1 stucco-lost edge, and every outline must follow its paint-family boundary
 (>= 90 % of the contour within 3 px of the family mask's edge, >= 40 % of
-the interior paint-family) instead of being a random pixel set.
+the interior paint-family) instead of being a random pixel set. A stroke
+net the closing would bridge into a slab below the 40 % interior bar must
+not become a figure.
 """
 import os
 import tempfile
@@ -21,7 +23,9 @@ import tempfile
 import cv2
 import numpy as np
 import pytest
+from scipy.ndimage import binary_closing as nd_binary_closing
 from scipy.ndimage import binary_erosion as nd_binary_erosion
+from scipy.ndimage import label as nd_label
 
 import flaca.features as features
 from flaca import condition, painted_shapes, scene
@@ -35,6 +39,8 @@ BAND_X0, BAND_X1 = 60, 458
 BAND_GAP = (255, 265)                    # 10 px plaster gap splitting the band
 SCALLOPS = ((150, 182, 14), (259, 182, 14), (368, 182, 14))   # (cx, cy, r)
 FIGURES = ((180, 340, 20), (340, 400, 20))
+NET_X0, NET_Y0 = 380, 420                # the stroke net's top-left corner
+NET_STROKES, NET_W, NET_GAP, NET_H = 8, 2, 4, 70
 
 PLASTER = (214, 198, 168)     # a* ~1, not a paint family
 SUBSTRATE = (238, 236, 232)   # the bare substrate of the stucco-lost strip
@@ -255,6 +261,44 @@ def test_plain_wall_has_no_shapes():
     h = w = 240
     img = np.full((h, w, 3), PLASTER, np.uint8)
     assert _fallback_shapes(img) == []
+
+
+def test_sparse_stroke_net_is_not_a_figure():
+    """A 5x5 closing bridges a net of thin green strokes (2 px wide,
+    4 px apart) into one solid slab that clears the 0.15 % size floor,
+    but the slab's interior is only ~36 % paint family - a flake net in
+    a stain, not a figure. The density floor (the item's own 40 %
+    interior bar) must drop it, leaving the figure count at the two
+    blobs."""
+    img = np.array(shapes_image(), np.uint8)
+    for i in range(NET_STROKES):
+        x = NET_X0 + i * (NET_W + NET_GAP)
+        img[NET_Y0:NET_Y0 + NET_H, x:x + NET_W] = FIGURE_RGB
+    sres = _fallback_scene(img)
+    shapes = _fallback_shapes(img, scene_res=sres)
+    n = {t: sum(1 for s in shapes if s.type == t) for t in painted_shapes.TYPE_ORDER}
+    assert n[TYPE_FIGURE] == 2, n
+
+    # prove the slab clears the size floor, so the drop is the density
+    # floor doing its work: the net's gap pixel is closed into the slab,
+    # and the slab's interior is below MIN_PAINT_FRACTION of the raw
+    # figure family
+    _, ciel = condition.feature_grid(img)
+    a, b = ciel[..., 1], ciel[..., 2]
+    regions = condition.paint_regions(ciel, sres.wall_mask)
+    zone = {name: mask for name, mask, _f in regions}[condition.REGION_NAMES[3]]
+    raw = (scene._band_family_mask(a, b, "green")
+           | (scene._band_family_mask(a, b, "warm")
+              & (b >= painted_shapes.OCHRE_BSTAR_MIN))) & zone
+    closed = nd_binary_closing(raw, structure=np.ones(
+        (painted_shapes.FIGURE_CLOSE, painted_shapes.FIGURE_CLOSE)))
+    nlab, _ = nd_label(closed, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.int32))
+    gap_y = NET_Y0 + NET_H // 2
+    gap_x = NET_X0 + 2 * (NET_W + NET_GAP) + NET_W + NET_GAP // 2   # mid-gap
+    assert not raw[gap_y, gap_x] and closed[gap_y, gap_x]     # the closing bridged it
+    slab = nlab == nlab[gap_y, gap_x]
+    assert slab.sum() >= painted_shapes.FIGURE_MIN * sres.wall_mask.sum()
+    assert (raw & slab).sum() / slab.sum() < painted_shapes.MIN_PAINT_FRACTION
 
 
 def test_bad_input_is_rejected():

@@ -29,6 +29,13 @@ so every outline lies on the boundary between paint and plaster:
    found their boundaries good. One contour per connected piece of each
    strip.
 
+A component whose filled interior is less than MIN_PAINT_FRACTION of the
+raw paint family is dropped at selection, for all four types: the
+closing bridged flake specks (or a dark stain holding paint specks)
+into a net, not a painted shape. The number is the item's own done-when
+bar - "40 % of its interior pixels are paint-family" - so a shape the
+outlines could not satisfy is never drawn.
+
 Per shape: type, the contour (cv2.findContours) plus its approxPolyDP
 polygon, the area and the outline length. Deterministic for a given
 photo (no RNG); it only reuses the scene and condition API, so the two
@@ -82,6 +89,9 @@ CC_MIN = 0.0015           # bands and strips: a component below 0.15 % of
                           # the wall is flaking speckle, not a shape piece
 CC_FRACTION = 0.15        # ... and below 15 % of its band/strip mask
 MAX_CC_PER_BAND = 2       # a band is one shape: at most two contours
+MIN_PAINT_FRACTION = 0.40 # a shape's filled interior must be at least this
+                          # much of the raw paint family - the item's own
+                          # done-when bar, applied at selection
 POLY_EPS = 0.001          # approxPolyDP: 0.1 % of the outline length
 
 
@@ -105,9 +115,12 @@ class PaintedShape:
                 "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]}
 
 
-def _contour_shapes(mask, shape_type, band=""):
+def _contour_shapes(mask, shape_type, family=None, band=""):
     """The shapes of one mask's connected components (RETR_EXTERNAL, one
     contour per component). The shape's area is its filled interior in px.
+    When `family` - the raw, unclosed paint-family mask - is given, a
+    component whose filled interior is less than MIN_PAINT_FRACTION of it
+    is dropped (the closing bridged a flake net, not a painted shape).
     Returns [] for an empty mask."""
     out = []
     if not mask.any():
@@ -118,6 +131,8 @@ def _contour_shapes(mask, shape_type, band=""):
     for c in cnts:
         fill = np.zeros((h, w), bool)
         cv2.fillPoly(fill, [c], True)
+        if family is not None and (fill & family).sum() < MIN_PAINT_FRACTION * fill.sum():
+            continue
         length = int(round(cv2.arcLength(c, True)))
         poly = cv2.approxPolyDP(c, POLY_EPS * max(1, length), True)
         out.append(PaintedShape(shape_type, c, poly.reshape(-1, 1, 2),
@@ -152,8 +167,9 @@ def _keep_components(mask, min_area, min_fraction=0.0, max_n=None):
 # --------------------------------------------------------------------------------------
 
 def _band_masks(bands, ciel, wm):
-    """[(family, mask)]: each painted band's paint-family pixels within the
-    band's rows, wall only, closed 3x3."""
+    """[(family, raw, mask)]: each painted band's paint-family pixels
+    within the band's rows, wall only (raw), and the same closed 3x3 over
+    the worn speckles (mask)."""
     h, w = wm.shape[:2]
     a, b = ciel[..., 1], ciel[..., 2]
     out = []
@@ -162,8 +178,7 @@ def _band_masks(bands, ciel, wm):
         m = np.zeros((h, w), bool)
         m[y0:y1, :] = True
         m &= wm & fam
-        m = binary_closing(m, structure=np.ones((3, 3)))
-        out.append((family, m))
+        out.append((family, m, binary_closing(m, structure=np.ones((3, 3)))))
     return out
 
 
@@ -183,22 +198,25 @@ def _scallop_family(ciel, wm, bands):
     return (a > SCALLOP_ASTAR_MIN) & (b > YELLOW_BSTAR_MIN) & rowm & wm
 
 
-def _scallop_mask(ciel, wm, bands):
+def _scallop_mask(raw):
     """The scallop family in the scallop zone, closed over the flaking."""
-    return binary_closing(_scallop_family(ciel, wm, bands),
-                          structure=np.ones((SCALLOP_CLOSE, SCALLOP_CLOSE)))
+    return binary_closing(raw, structure=np.ones((SCALLOP_CLOSE, SCALLOP_CLOSE)))
 
 
-def _figure_mask(ciel, regions, shape):
-    """The figure family (blue | blue-green | ochre) in the figures zone,
-    closed ~5 px to bridge small flake holes."""
+def _figure_family(ciel, regions, shape):
+    """(h, w) bool: the figure family (blue | blue-green | ochre) in the
+    figures zone, no closing."""
     a, b = ciel[..., 1], ciel[..., 2]
     zone = _zone(regions, condition.REGION_NAMES[3], shape)
     warm = scene._band_family_mask(a, b, "warm")
     green = scene._band_family_mask(a, b, "green")
     ochre = warm & (b >= OCHRE_BSTAR_MIN)
-    fig = (green | ochre) & zone
-    return binary_closing(fig, structure=np.ones((FIGURE_CLOSE, FIGURE_CLOSE)))
+    return (green | ochre) & zone
+
+
+def _figure_mask(raw):
+    """The figure family, closed ~5 px to bridge small flake holes."""
+    return binary_closing(raw, structure=np.ones((FIGURE_CLOSE, FIGURE_CLOSE)))
 
 
 def _zone(regions, name, shape):
@@ -247,22 +265,26 @@ def painted_shapes(rgb, scene_res: Optional[SceneResult] = None) -> List[Painted
     shapes: List[PaintedShape] = []
 
     # (1) bands: up to two contours per band (flaking can split one in two)
-    for family, m in _band_masks(bands, ciel, wm):
+    for family, raw, m in _band_masks(bands, ciel, wm):
         kept = _keep_components(m, CC_MIN * wall_px, CC_FRACTION, MAX_CC_PER_BAND)
-        shapes.extend(_contour_shapes(kept, TYPE_BAND, band=family))
+        shapes.extend(_contour_shapes(kept, TYPE_BAND, family=raw, band=family))
 
     # (2) scallops: one contour per lobe above the floor
-    shapes.extend(_contour_shapes(_keep_components(_scallop_mask(ciel, wm, bands),
-                                                   SCALLOP_MIN * wall_px), TYPE_SCALLOP))
+    sraw = _scallop_family(ciel, wm, bands)
+    shapes.extend(_contour_shapes(_keep_components(_scallop_mask(sraw),
+                                                   SCALLOP_MIN * wall_px),
+                                  TYPE_SCALLOP, family=sraw))
 
     # (3) figures: one contour per figure above the floor
-    shapes.extend(_contour_shapes(_keep_components(_figure_mask(ciel, regions, wm.shape),
-                                                   FIGURE_MIN * wall_px), TYPE_FIGURE))
+    fraw = _figure_family(ciel, regions, wm.shape)
+    shapes.extend(_contour_shapes(_keep_components(_figure_mask(fraw),
+                                                   FIGURE_MIN * wall_px),
+                                  TYPE_FIGURE, family=fraw))
 
     # (4) stucco-lost edges: the pieces of each excluded strip
     for _name, m in _stucco_masks(scene_res):
         kept = _keep_components(m, CC_MIN * wall_px, CC_FRACTION, MAX_CC_PER_BAND)
-        shapes.extend(_contour_shapes(kept, TYPE_STUCCO))
+        shapes.extend(_contour_shapes(kept, TYPE_STUCCO, family=m))
 
     shapes.sort(key=lambda s: TYPE_ORDER.index(s.type))
     return shapes
