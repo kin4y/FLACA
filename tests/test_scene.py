@@ -175,9 +175,9 @@ def test_strip_roles():
     labels[8:13, 30:50] = 1       # (50 % < the 60 % one-piece threshold)
     labels[80:, :] = 2            # the whole bottom strip, one piece
     roles = scene.strip_roles(labels)
-    assert roles[0] == "ceiling"
+    assert roles[0] == "stucco lost (top)"
     assert roles[1] == ""        # not one connected piece
-    assert roles[2] == "floor"
+    assert roles[2] == "stucco lost (bottom)"
     assert roles[3] == ""        # the middle
 
 
@@ -215,9 +215,9 @@ def test_region_entries_order_and_roles():
         [2, 2],
         [2, 2],
     ], np.int32)  # id 3 is missing; 0 on top, then 1, then 2
-    entries = scene._region_entries(labels, ["ceiling", "", "", ""])
+    entries = scene._region_entries(labels, ["stucco lost (top)", "", "", ""])
     assert [e["id"] for e in entries] == [0, 1, 2]
-    assert entries[0]["name"] == "ceiling" and entries[0]["excluded"]
+    assert entries[0]["name"] == "stucco lost (top)" and entries[0]["excluded"]
     assert [e["name"] for e in entries[1:]] == ["wall 1", "wall 2"]
 
 

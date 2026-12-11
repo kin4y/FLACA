@@ -29,9 +29,10 @@ photo into spatially coherent SCENE regions and only then looks at colour:
    flaca.names.name_clusters.
 5. Exclusions. A region that sits (up to one pixel row) entirely in the top
    strip y < 0.15 or the bottom strip y > 0.75 as one connected piece
-   (>= 60 %) is the ceiling or the floor: excluded=true. Every class
-   percentage is relative to the wall (the non-excluded pixels), which the
-   report states.
+   (>= 60 %) is a zone where the stucco is completely lost (the person's
+   correction of 2026-12-11: these are part of the wall, not a ceiling or
+   a floor): excluded=true. Every class percentage is relative to the
+   painted wall (the non-excluded pixels), which the report states.
 """
 import numpy as np
 import cv2
@@ -227,9 +228,11 @@ def majority_smooth(labels, lab, radius=1, iters=1, keep=0.7):
 
 def strip_roles(labels, top_frac=TOP_FRAC, bottom_frac=BOTTOM_FRAC,
                 cc_min=CC_MIN, strip_min=STRIP_MIN):
-    """'ceiling' / 'floor' / '' per region: one connected piece (>= cc_min)
-    that sits (up to one row) entirely in the top or bottom strip - the
-    probe's strip check."""
+    """'stucco lost (top)' / 'stucco lost (bottom)' / '' per region: one
+    connected piece (>= cc_min) that sits (up to one row) entirely in the
+    top or bottom strip - the probe's strip check. The person checked the
+    photo: these strips are not a ceiling or a floor but wall where the
+    stucco has completely come off."""
     h, w = labels.shape
     k = int(labels.max()) + 1
     yy = (np.arange(h) / h)[:, None]
@@ -242,9 +245,9 @@ def strip_roles(labels, top_frac=TOP_FRAC, bottom_frac=BOTTOM_FRAC,
         role = ""
         if n and largest_cc(m) >= cc_min:
             if int((m & top).sum()) >= strip_min * n:
-                role = "ceiling"
+                role = "stucco lost (top)"
             elif int((m & bot).sum()) >= strip_min * n:
-                role = "floor"
+                role = "stucco lost (bottom)"
         roles.append(role)
     return roles
 
@@ -431,7 +434,7 @@ def scene_map(rgb, seed=SEED):
 
     rgb: (H, W, 3) or (H, W, 4) uint8, RGB. Returns a SceneResult with the
     scene regions (labels), the final classes (class_labels, classes), the
-    ceiling/floor exclusions and the wall mask. Every percentage in classes
+    stucco-lost strip exclusions and the wall mask. Every percentage in classes
     is relative to the wall; every percentage in regions is of the photo.
     Deterministic for a given rgb (fixed seeds, no network, models from
     flaca.features / FLACA_MODELS_DIR).

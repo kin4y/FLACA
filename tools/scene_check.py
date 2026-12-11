@@ -83,13 +83,15 @@ def done_when(res, stats, seconds):
         "no_moss": all("moss" not in s["name"] and "vegetation" not in s["name"]
                        for s in stats),
     }
-    # (c) ceiling and floor excluded; every percentage wall-only
+    # (c) the stucco-lost strips are excluded; every percentage wall-only
     excl_regions = [r for r in res.regions if r["excluded"]]
     roles = [r["name"] for r in excl_regions]
-    dw["c_ceiling_floor_excluded"] = {
+    dw["c_stucco_lost_strips_excluded"] = {
         "excluded_regions": excl_regions,
         "wall_share_pct": round(res.wall_share_pct, 2),
-        "ceiling_and_floor_present": "ceiling" in roles and "floor" in roles,
+        "stucco_lost_top_and_bottom_present":
+            any(r.startswith("stucco lost (top)") for r in roles)
+            and any(r.startswith("stucco lost (bottom)") for r in roles),
         "all_percentages_wall_only": True,
     }
     # (d) no single plaster-like class over 25 % of the wall
