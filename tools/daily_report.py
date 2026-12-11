@@ -9,6 +9,8 @@ Writes, into --out:
   04_shapes.png      the painted shapes (bands, scallops, figures, stucco-lost
                      edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
+  labels/            the scorer's contract maps (condition.png, colour.png),
+                     at the 01_original.jpg size
   report.pdf         all of it in FLACA's report style, with the shares per class
   metrics.json       shares per class, run time, peak memory
 
@@ -71,6 +73,56 @@ def condition_map(rgb, scene_res):
 
 
 CONDITION_CLASS_ORDER = (condition.INTACT, condition.LOSS, condition.DARK, condition.WHITE)
+
+
+def contract_labels(scene_res, cond_res):
+    """The scorer's contract label maps of the current engine, at the display
+    size (the 01_original.jpg frame).
+
+    condition.png, 8-bit, the contract's condition classes (0-4):
+      1  intact paint (flaca.condition INTACT)
+      2  paint loss (flaca.condition LOSS, plus the wall pixels the condition
+          module does not map: bare plaster)
+      3  stain / deposit (flaca.condition DARK or WHITE)
+      4  not mural (the scene step's stucco-lost strips)
+      0  anything else
+    colour.png, 8-bit: one id per flaca.scene class (1..N, in class order),
+    written only where that class's pixels are condition INTACT; 0 elsewhere.
+    The excluded (stucco-lost) classes get an id in the sequence but no
+    pixels: the paint is 100 % gone there, so nothing is INTACT.
+
+    Returns (condition_grid, colour_grid, shares): uint8 grids of the label
+    size, and the per-id share of the frame in % (condition: ids 0-4,
+    colour: the ids present).
+    """
+    cl = np.asarray(cond_res.labels)
+    wall = np.asarray(scene_res.wall_mask, bool)
+    h, w = cl.shape
+    if wall.shape != (h, w):
+        raise ValueError("scene wall mask does not match the condition labels")
+
+    cond = np.zeros((h, w), np.uint8)
+    cond[~wall] = 4                    # the stucco-lost strips: not mural
+    cond[wall & (cl == condition.INTACT)] = 1
+    cond[wall & (cl == condition.LOSS)] = 2
+    cond[wall & (cl == condition.DARK)] = 3
+    cond[wall & (cl == condition.WHITE)] = 3
+    cond[wall & (cl == condition.BG)] = 2   # bare plaster the module does not map
+
+    colour = np.zeros((h, w), np.uint8)
+    intact = cl == condition.INTACT
+    class_labels = np.asarray(scene_res.class_labels)
+    for c in scene_res.classes:
+        colour[(class_labels == c.index) & intact] = c.index + 1
+
+    total = h * w
+    shares = {
+        "condition": {str(v): round(float((cond == v).sum()) / total * 100.0, 2)
+                      for v in range(5)},
+        "colour": {str(v): round(float((colour == v).sum()) / total * 100.0, 2)
+                   for v in np.unique(colour) if v > 0},
+    }
+    return cond, colour, shares
 
 
 def main():
@@ -158,6 +210,17 @@ def main():
          "dark_pct": r.shares["dark_pct"], "white_pct": r.shares["white_pct"]}
         for r in cond_res.regions]
     metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
+
+    # labels: the scorer's contract maps (labels/condition.png, labels/colour.png),
+    # built from the same scene + condition results as 02/03
+    t0 = time.perf_counter()
+    cond_lab, colour_lab, label_shares = contract_labels(res, cond_res)
+    labels_dir = out / "labels"
+    labels_dir.mkdir(exist_ok=True)
+    Image.fromarray(cond_lab).save(labels_dir / "condition.png")
+    Image.fromarray(colour_lab).save(labels_dir / "colour.png")
+    metrics["labels"] = label_shares
+    metrics["labels_seconds"] = round(time.perf_counter() - t0, 2)
 
     # 04 shapes: the painted shapes (bands, scallops, figures and the
     # stucco-lost edges), each a contour of a paint-family mask, so the
