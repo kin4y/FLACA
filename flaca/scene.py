@@ -14,20 +14,20 @@ photo into spatially coherent SCENE regions and only then looks at colour:
 2. Shadow correction. L' = L - smooth large-scale lightness, the same
    Gaussian estimate as the report's 05 page (sigma = max(w, h) / 40), so a
    band in the shadow is the same class as the same band in the light.
-4. Painted bands. Wall paintings are organised in horizontal bands (a red
+3. Painted bands. Wall paintings are organised in horizontal bands (a red
    band, a blue-green band, ...). A worn band cannot be told from the
    plaster by colour alone - its worn pixels sit between the intact paint
    and the cream plaster in (L', a*, b*) - so the band's position
    identifies it: a band is a run of rows dominated by one paint family
    (warm red-brown/ochre, or blue-green), and each band becomes one class.
    On a plain wall this step finds nothing.
-5. Colour classes. Within each scene region the non-band pixels are clustered in
+4. Colour classes. Within each scene region the non-band pixels are clustered in
    (L', a*, b*) with 1-3 k-means clusters (inertia elbow): a band in the
    shadow and the same band in the light are one class. A class's reported
    Lab is the mean photo colour of its pixels, so the name and the Munsell
    notation describe what is in the photo; the classes are named with
    flaca.names.name_clusters.
-6. Exclusions. A region that sits (up to one pixel row) entirely in the top
+5. Exclusions. A region that sits (up to one pixel row) entirely in the top
    strip y < 0.15 or the bottom strip y > 0.75 as one connected piece
    (>= 60 %) is the ceiling or the floor: excluded=true. Every class
    percentage is relative to the wall (the non-excluded pixels), which the
@@ -335,7 +335,7 @@ def _painted_bands(labc_cie, wall_mask, row_frac=1.0 / 200):
     return bands
 
 
-def _band_classes(bands, labc_cie, lab_photo, rgb, wall_mask):
+def _band_classes(bands, labc_cie, wall_mask):
     """One class per detected band: the band's rows, its paint family, the
     wall only, closed 3x3 (worn paint breaks up into small speckles)."""
     h, w = wall_mask.shape[:2]
@@ -468,8 +468,7 @@ def scene_map(rgb, seed=SEED):
     # which the per-region colour split cannot keep with its paint); the
     # remaining wall pixels get the per-region sub-clusters.
     band_mask = np.zeros(h * w, bool)
-    for family, m in _band_classes(_painted_bands(labc_cie, wall_mask),
-                                   labc_cie, lab, rgb, wall_mask):
+    for family, m in _band_classes(_painted_bands(labc_cie, wall_mask), labc_cie, wall_mask):
         pix = np.flatnonzero(m.ravel())
         _add_class(pix, -1, False, family)
         band_mask[pix] = True
