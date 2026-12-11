@@ -40,6 +40,11 @@ module asks, for every band, what is still there:
 4. Stains (goal 4) are intentionally NOT a class yet: on this photo they
    do not separate cleanly from the four classes, and they stay a later
    item.
+5. The stucco-lost zones. The scene step's excluded strips are not a
+   ceiling or a floor (the person's correction, 2026-12-11): they are
+   wall where the stucco has completely come off. The paint is 100 % gone
+   there, so they are marked LOSS on the map and counted in the map's
+   shares, but they stay out of the painted-wall percentages.
 
 Deterministic (no RNG), models only through flaca.scene, no network.
 """
@@ -56,6 +61,8 @@ MODEL_NAME = "scene+texture v1"
 # class ids in the label grid: 0 is the background (no painted region)
 BG, INTACT, LOSS, DARK, WHITE = 0, 1, 2, 3, 4
 CLASS_NAMES = {INTACT: "intact", LOSS: "loss", DARK: "dark patch", WHITE: "white deposit"}
+CLASS_COLORS = {INTACT: (40, 40, 40), LOSS: (255, 200, 0),
+                DARK: (120, 0, 160), WHITE: (245, 245, 245)}
 SHARE_KEYS = {INTACT: "intact_pct", LOSS: "loss_pct", DARK: "dark_pct", WHITE: "white_pct"}
 
 # prototype selection (all thresholds in CIELab units; t in CIE lightness)
@@ -121,9 +128,12 @@ class ConditionResult:
     regions: List[RegionStat]
     wall_share_pct: float
     model: str = MODEL_NAME
+    stucco_lost_px: int = 0           # stucco-lost wall zones, marked loss
 
     @property
-    def region_px(self):
+    def mapped_px(self):
+        """All pixels the map covers: the paint regions plus the
+        stucco-lost zones (the map's shares are relative to this)."""
         return int((self.labels >= INTACT).sum())
 
 
@@ -306,14 +316,24 @@ def _open_masks(labels, region):
 # The condition map
 # --------------------------------------------------------------------------------------
 
+def _mark_stucco_lost(labels, wm):
+    """Mark the wall zones where the stucco is completely lost (the scene
+    step's excluded strips) as LOSS on the map: the paint is 100 % gone
+    there. Returns the number of such pixels."""
+    lost = ~wm
+    labels[lost] = LOSS
+    return int(lost.sum())
+
+
 def condition_map(rgb, scene_res: Optional[SceneResult] = None):
     """The condition map of one photo (paint loss per band).
 
     rgb: (H, W, 3) or (H, W, 4) uint8, RGB. scene_res: a flaca.scene
     SceneResult to reuse (its wall mask and band detection); computed here
     when None. Returns a ConditionResult whose label grid marks every paint
-    region pixel as intact / loss / dark patch / white deposit; everything
-    else is background. Deterministic for a given rgb.
+    region pixel as intact / loss / dark patch / white deposit, and the
+    stucco-lost zones (the scene step's excluded strips) as loss; the rest
+    is background. Deterministic for a given rgb.
     """
     rgb = np.asarray(rgb)
     if rgb.ndim not in (2, 3) or rgb.shape[-1] not in (3, 4) or rgb.dtype != np.uint8:
@@ -326,7 +346,6 @@ def condition_map(rgb, scene_res: Optional[SceneResult] = None):
         scene_res = scene.scene_map(rgb)
     wm = scene_res.wall_mask
     wall_total = int(wm.sum())
-
     labels = np.zeros((h, w), np.int32)
     stats: List[RegionStat] = []
     for name, mask, family in paint_regions(ciel, wm):
@@ -367,5 +386,9 @@ def condition_map(rgb, scene_res: Optional[SceneResult] = None):
             shares=shares, class_means=class_means,
             prototypes={CLASS_NAMES[c]: [round(float(v), 2) for v in p]
                         for c, p in protos.items()}))
+    # The stucco-lost zones (the scene step's excluded strips) are wall,
+    # not ceiling/floor: the paint is 100 % gone, so the map marks them loss.
+    stucco_lost_px = _mark_stucco_lost(labels, wm)
     return ConditionResult(labels=labels, regions=stats,
-                           wall_share_pct=round(wall_total / (h * w) * 100.0, 2))
+                           wall_share_pct=round(wall_total / (h * w) * 100.0, 2),
+                           stucco_lost_px=stucco_lost_px)

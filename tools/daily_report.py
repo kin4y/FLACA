@@ -5,7 +5,7 @@
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
   02_colors.png      the color classes (FLACA's k-means) as a map with a legend
-  03_condition.png   the condition map (none in the baseline: there is no method for it yet)
+  03_condition.png   the condition map: paint loss per band (flaca.condition)
   04_shapes.png      outlines of the color regions on the photo
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   report.pdf         all of it in FLACA's report style, with the shares per class
@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import scene  # noqa: E402
+from flaca import condition, scene  # noqa: E402
 from flaca.io import fit_size, load_picture, resize_labels, resize_rgb  # noqa: E402
 from flaca.names import name_clusters  # noqa: E402
 from flaca.params import ColorParams  # noqa: E402
@@ -73,15 +73,13 @@ def color_classes(path, k):
     return an, time.perf_counter() - t0
 
 
-def condition(rgb):
-    """The condition map (intact paint, loss, moss, stains, dark and white patches). None with the reason until
-    there is a method for it."""
-    return None, "no condition method yet"
+def condition_map(rgb, scene_res):
+    """The condition map hook: paint loss per band (flaca.condition),
+    reusing the scene step's wall mask, band detection and shading."""
+    return condition.condition_map(rgb, scene_res)
 
 
-CONDITION_COLORS = {"intact": (40, 40, 40), "loss": (255, 200, 0), "damaged": (255, 200, 0), "crack": (220, 30, 30),
-                    "stain": (40, 110, 255), "moss": (40, 170, 60), "white": (245, 245, 245),
-                    "dark": (120, 0, 160)}
+CONDITION_CLASS_ORDER = (condition.INTACT, condition.LOSS, condition.DARK, condition.WHITE)
 
 
 def main():
@@ -93,7 +91,7 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
-    metrics = {"engine": "2026-12-11 (scene-aware color classes; shapes from the k-means baseline)",
+    metrics = {"engine": "2026-12-11 (scene-aware color classes, paint-loss condition map; shapes from the k-means baseline)",
                "image": Path(args.image).name}
 
     an, _t_an = color_classes(args.image, args.k)  # still used by 04 shapes
@@ -103,7 +101,7 @@ def main():
     Image.fromarray(rgb).save(out / "01_original.jpg", quality=88)
 
     # 02 colors: scene-aware classes (flaca.scene), each shown in its mean
-    # photo colour; the percentages are of the wall (ceiling/floor excluded)
+    # photo colour; the percentages are of the painted wall (stucco-lost strips excluded)
     t0 = time.perf_counter()
     res = scene.scene_map(rgb)
     cmap = np.zeros((dh, dw, 3), np.uint8)
@@ -121,7 +119,7 @@ def main():
     metrics["shadow_corrected"] = True
     metrics["wall_share_pct"] = round(res.wall_share_pct, 2)
 
-    # 02_scene: the scene regions, labelled; ceiling and floor are excluded
+    # 02_scene: the scene regions, labelled; the stucco-lost strips are excluded
     cmap = np.zeros((dh, dw, 3), np.uint8)
     tab = plt.get_cmap("tab20")
     j = 0
@@ -148,22 +146,27 @@ def main():
     save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
              f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted in the paint percentages")
 
-    # 03 condition
+    # 03 condition: paint loss per band (flaca.condition), reusing the scene step
     t0 = time.perf_counter()
-    cond, why = condition(an.picture.rgb)
-    if cond:
-        name, classes, clab, small = cond
-        cl = np.asarray(Image.fromarray(clab.astype(np.uint8)).resize((dw, dh), Image.NEAREST))
-        cpal = np.array([CONDITION_COLORS.get(c, (128, 128, 128)) for c in classes], np.uint8)
-        tint = (0.45 * rgb + 0.55 * cpal[np.minimum(cl, len(classes) - 1)]).astype(np.uint8)
-        shares = {c: round(float((clab == i).mean() * 100), 2) for i, c in enumerate(classes)}
-        save_map(out / "03_condition.png", tint, [(f"{c} {shares[c]:.1f} %", CONDITION_COLORS.get(c, (128, 128, 128)))
-                                                  for c in classes], f"Condition ({name}, tinted over the photo)")
-        metrics["condition"] = {"model": name, "percent": shares}
-    else:
-        metrics["condition"] = {"model": None, "why": why}
-        save_map(out / "03_condition.png", (rgb * 0.35 + 160).astype(np.uint8), [("not available", (128, 128, 128))],
-                 f"Condition: not available ({why[:90]})")
+    cond_res = condition_map(rgb, res)
+    tint = rgb.astype(np.float32).copy()
+    for c in CONDITION_CLASS_ORDER:
+        m = cond_res.labels == c
+        if m.any():
+            tint[m] = 0.45 * rgb[m] + 0.55 * np.array(condition.CLASS_COLORS[c], np.float32)
+    mapped = max(1, cond_res.mapped_px)
+    cond_shares = {condition.CLASS_NAMES[c]: round(float((cond_res.labels == c).sum()) / mapped * 100.0, 2)
+                   for c in CONDITION_CLASS_ORDER}
+    save_map(out / "03_condition.png", tint.astype(np.uint8),
+             [(f"{condition.CLASS_NAMES[c]} {cond_shares[condition.CLASS_NAMES[c]]:.1f} %",
+               condition.CLASS_COLORS[c]) for c in CONDITION_CLASS_ORDER],
+             f"Condition ({cond_res.model}): paint loss per band, % of the mapped wall surface")
+    metrics["condition"] = {"model": cond_res.model, "percent": cond_shares}
+    metrics["condition_regions"] = [
+        {"region": r.name, "percent_of_wall": r.percent_of_wall,
+         "intact_pct": r.shares["intact_pct"], "loss_pct": r.shares["loss_pct"],
+         "dark_pct": r.shares["dark_pct"], "white_pct": r.shares["white_pct"]}
+        for r in cond_res.regions]
     metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
 
     # 04 shapes: outlines of each color class's connected regions (speckles under 0.05 % left out)
@@ -211,11 +214,15 @@ def main():
              f"(L' = L minus the smooth shading estimate, sigma = max(w,h)/40), each region is split "
              f"into 1-3 colour classes in (L', a*, b*), and the painted bands - horizontal strips "
              f"dominated by one paint family, found from the row profile of the paint fraction - are "
-             f"their own classes, worn paint included. The rock ceiling and the floor strip are "
-             f"detected and excluded: every colour percentage is relative to the wall only "
-             f"(wall = {res.wall_share_pct:.1f} % of the photo). There is no condition map yet. The shapes "
-             f"are the outlines of the color-class regions (k-means baseline). The geometry page shows only "
-             f"a lightness-based illumination estimate so far.")
+             f"their own classes, worn paint included. The top and bottom zones, where the "
+             f"stucco is completely lost, are part of the wall (checked by the person), not a "
+             f"ceiling or a floor: they are excluded from the colour percentages, which are "
+             f"relative to the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
+             f"photo). The condition map (flaca.condition) assigns every paint-region pixel to "
+             f"intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
+             f"shadow-corrected colour plus local texture; the stucco-lost zones count as loss. "
+             f"The shapes are the outlines of the color-class regions (k-means baseline). The "
+             f"geometry page shows only a lightness-based illumination estimate so far.")
     for f, title in (("01_original.jpg", "Photo"), ("02_colors.png", "Color classes"),
                      ("02_scene.png", "Scene regions"), ("03_condition.png", "Condition"),
                      ("04_shapes.png", "Shapes"), ("05_geometry.png", "Geometry and illumination")):
@@ -224,18 +231,23 @@ def main():
         pdf.image(str(out / f), w=180)
     pdf.add_page()
     pdf.heading("Shares", size=13)
-    pdf.line_text(f"Percentages are of the wall only (wall = {res.wall_share_pct:.1f} % of the photo; "
-                  f"ceiling and floor excluded).", size=9, h=5)
+    pdf.line_text(f"Percentages are of the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
+                  f"photo; the stucco-lost zones are excluded from the colour percentages and "
+                  f"counted as loss on the condition map).", size=9, h=5)
     pdf.line_text("", h=3)
     for c in metrics["colors"]:
         pdf.line_text(f"{c['label']}  {c['name']}  {c['hex']}  {c['munsell']}  {c['percent']:.1f} %", size=9, h=5)
     cond_m = metrics["condition"]
     pdf.line_text("", h=3)
-    if cond_m.get("model"):
-        for k, v in cond_m["percent"].items():
-            pdf.line_text(f"{k}: {v:.1f} %  ({cond_m['model']})", size=9, h=5)
-    else:
-        pdf.line_text(f"Condition: not available ({cond_m['why'][:100]})", size=9, h=5)
+    pdf.line_text(f"Condition ({cond_m['model']}), % of the mapped wall surface (the painted "
+                  f"regions plus the stucco-lost zones, which count as loss):", size=9, h=5)
+    for k, v in cond_m["percent"].items():
+        pdf.line_text(f"  {k}: {v:.1f} %", size=9, h=5)
+    for r in metrics["condition_regions"]:
+        pdf.line_text(f"{r['region']}: {r['intact_pct']:.1f} % still painted, "
+                      f"{r['loss_pct']:.1f} % lost to plaster, {r['dark_pct']:.1f} % dark, "
+                      f"{r['white_pct']:.1f} % white ({r['percent_of_wall']:.1f} % of the wall)",
+                      size=9, h=5)
     (out / "report.pdf").write_bytes(pdf.output_bytes())
     print(json.dumps({k: metrics[k] for k in ("seconds_total", "peak_memory_mb", "shapes")}, indent=None))
 

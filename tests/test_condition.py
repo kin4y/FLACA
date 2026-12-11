@@ -21,8 +21,8 @@ import pytest
 import flaca.features as features
 import flaca.scene as scene
 from flaca import condition
-from flaca.condition import (BG, DARK, INTACT, LOSS, WHITE, _assign, _open_masks,
-                             _smooth, local_texture)
+from flaca.condition import (BG, DARK, INTACT, LOSS, WHITE, _assign, _mark_stucco_lost,
+                             _open_masks, _smooth, local_texture)
 
 
 def _have_torch():
@@ -152,6 +152,20 @@ def test_open_masks_removes_thin_keeps_blobs():
     assert (out[21:27, 21:27] == LOSS).all()
 
 
+def test_mark_stucco_lost_helper():
+    """The stucco-lost zones (outside the scene's wall mask) are marked
+    loss; region pixels and other background stay untouched."""
+    labels = np.zeros((10, 10), np.int32)
+    labels[4:8, 2:8] = INTACT
+    wm = np.ones((10, 10), bool)
+    wm[:3, :] = False                  # a stucco-lost strip on top
+    n = _mark_stucco_lost(labels, wm)
+    assert n == 30
+    assert (labels[:3, :] == LOSS).all()
+    assert (labels[4:8, 2:8] == INTACT).all()
+    assert (labels[8:, :] == BG).all()
+
+
 # --------------------------------------------------------------------------------------
 # The fallback: the full specification
 # --------------------------------------------------------------------------------------
@@ -178,7 +192,7 @@ def test_fallback_red_band_intact_loss_split():
     assert cm["loss"]["t"] >= 1.3 * cm["intact"]["t"]
     # the label grid is valid and covers exactly the region pixels
     assert set(np.unique(res.labels)) <= {BG, INTACT, LOSS, DARK, WHITE}
-    assert res.region_px == band.n_px
+    assert res.mapped_px == band.n_px
 
 
 def test_fallback_shadow_gradient_does_not_split_the_band():
@@ -206,6 +220,36 @@ def test_fallback_plain_wall_has_no_regions():
     res = _fallback_condition(np.clip(np.rint(img), 0, 255).astype(np.uint8))
     assert res.regions == []
     assert (res.labels == BG).all()
+
+
+def test_fallback_stucco_lost_strip_marked_loss():
+    """The person's check (F2, 2026-12-11): the top strip is not a ceiling
+    but wall where the stucco has completely come off. The scene step
+    excludes it from the painted wall; the condition map must mark it as
+    loss, not leave it out of the map."""
+    h = w = 240
+    img = np.full((h, w, 3), (214, 198, 168), np.float32)
+    img[0:30, :] = (238, 236, 232)    # the bare substrate of the stucco-lost zone
+    img[60:140, 40:200] = (150, 70, 52)
+    img = np.clip(np.rint(img), 0, 255).astype(np.uint8)
+    old = os.environ.get("FLACA_MODELS_DIR")
+    os.environ["FLACA_MODELS_DIR"] = tempfile.mkdtemp()
+    features.reset()
+    try:
+        sres = scene.scene_map(img)
+        res = condition.condition_map(img, sres)
+        assert any(r["excluded"] and r["name"].startswith("stucco lost")
+                   for r in sres.regions)
+        lost = ~sres.wall_mask
+        assert int(lost.sum()) > 0
+        assert (res.labels[lost] == LOSS).all()
+        assert res.stucco_lost_px == int(lost.sum())
+    finally:
+        features.reset()
+        if old is None:
+            os.environ.pop("FLACA_MODELS_DIR", None)
+        else:
+            os.environ["FLACA_MODELS_DIR"] = old
 
 
 # --------------------------------------------------------------------------------------
