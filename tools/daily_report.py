@@ -30,12 +30,13 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
 
+from flaca import scene  # noqa: E402
 from flaca.io import fit_size, load_picture, resize_labels, resize_rgb  # noqa: E402
 from flaca.names import name_clusters  # noqa: E402
 from flaca.params import ColorParams  # noqa: E402
-from flaca.pipeline import NOT_ANALYZED, analyze_picture  # noqa: E402
+from flaca.pipeline import analyze_picture  # noqa: E402
 
 DISPLAY_PX = 1600
 
@@ -92,26 +93,56 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
-    metrics = {"engine": "baseline 2026-12-11 (FLACA v2 k-means color classes)", "image": Path(args.image).name}
+    metrics = {"engine": "2026-12-11 (scene-aware color classes; shapes from the k-means baseline)",
+               "image": Path(args.image).name}
 
-    an, t_colors = color_classes(args.image, args.k)
+    an, _t_an = color_classes(args.image, args.k)  # still used by 04 shapes
     W, H = an.size
     dw, dh = display_size(W, H)
     rgb = resize_rgb(an.picture.rgb, (dw, dh), an.picture.alpha)
     Image.fromarray(rgb).save(out / "01_original.jpg", quality=88)
 
-    # 02 colors
-    labels = resize_labels(an.labels, (dw, dh), an.result.k)
-    pal = np.zeros((256, 3), np.uint8)
-    for c in an.clusters:
-        pal[c.index] = c.rgb
-    pal[NOT_ANALYZED] = (255, 255, 255)
-    cmap = pal[labels]
-    legend = [(f"{c.label} {c.name} {c.percent:.1f} %", c.rgb) for c in an.clusters]
-    save_map(out / "02_colors.png", cmap, legend, f"Color classes (k-means, k={args.k}), each shown in its mean color")
+    # 02 colors: scene-aware classes (flaca.scene), each shown in its mean
+    # photo colour; the percentages are of the wall (ceiling/floor excluded)
+    t0 = time.perf_counter()
+    res = scene.scene_map(rgb)
+    cmap = np.zeros((dh, dw, 3), np.uint8)
+    for c in res.classes:
+        cmap[res.class_labels == c.index] = c.rgb
+    legend = [(f"{c.label} {c.name} {c.percent:.1f} %{' (excluded)' if c.excluded else ''}", c.rgb)
+              for c in res.classes]
+    save_map(out / "02_colors.png", cmap, legend,
+             f"Color classes (scene-aware, {res.model}, k={res.k}), % of the wall, each in its mean color")
     metrics["colors"] = [{"label": c.label, "name": c.name, "hex": c.hex, "munsell": c.munsell,
-                          "percent": round(c.percent, 2)} for c in an.clusters]
-    metrics["colors_seconds"] = round(t_colors, 2)
+                          "percent": round(c.percent, 2), "excluded": c.excluded,
+                          "band": c.band or None} for c in res.classes]
+    metrics["colors_seconds"] = round(time.perf_counter() - t0, 2)
+    metrics["scene"] = {"model": res.model, "size": res.token_size, "k": res.k, "regions": res.regions}
+    metrics["shadow_corrected"] = True
+    metrics["wall_share_pct"] = round(res.wall_share_pct, 2)
+
+    # 02_scene: the scene regions, labelled; ceiling and floor are excluded
+    cmap = np.zeros((dh, dw, 3), np.uint8)
+    cmap_img = Image.fromarray(cmap)
+    draw = ImageDraw.Draw(cmap_img)
+    tab = plt.get_cmap("tab20")
+    j = 0
+    legend = []
+    for r in res.regions:  # already ordered top to bottom
+        color = (128, 128, 128) if r["excluded"] else tuple(int(v * 255) for v in tab(j % 20)[:3])
+        if not r["excluded"]:
+            j += 1
+        cmap[res.labels == r["id"]] = color
+        label = r["name"] + (" (excl.)" if r["excluded"] else "")
+        legend.append((f"{label} {r['percent']:.1f} %", color))
+        ys, xs = np.where(res.labels == r["id"])
+        if len(ys):
+            cy, cx = int(ys.mean()), int(xs.mean())
+            bright = sum(color) / 3 > 140
+            draw.text((cx - draw.textlength(label) / 2, cy - 6), label,
+                      fill=(10, 10, 10) if bright else (245, 245, 245))
+    save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
+             f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted in the paint percentages")
 
     # 03 condition
     t0 = time.perf_counter()
@@ -134,6 +165,7 @@ def main():
     # 04 shapes: outlines of each color class's connected regions (speckles under 0.05 % left out)
     import cv2
     t0 = time.perf_counter()
+    labels = resize_labels(an.labels, (dw, dh), an.result.k)
     shp = rgb.copy()
     min_area = 0.0005 * dw * dh
     n_shapes = 0
@@ -170,17 +202,27 @@ def main():
     pdf.heading(f"Daily report · {time.strftime('%Y-%m-%d')}")
     pdf.para(f"Photo: {metrics['image']} ({W} x {H} px). Engine: {metrics['engine']}. "
              f"Run time {metrics['seconds_total']} s, peak memory {metrics['peak_memory_mb']:.0f} MB.")
-    pdf.para("Color classes come from FLACA's k-means on CIELab a*/b*. There is no condition map yet. The shapes "
-             "are the outlines of the color-class regions. The geometry page shows only a lightness-based "
-             "illumination estimate so far.")
+    pdf.para(f"Color classes are scene-aware (flaca.scene, engine: {res.model}): scene regions come from "
+             f"clustering DINOv2 patch features (k={res.k}), the lightness is shadow-corrected "
+             f"(L' = L minus the smooth shading estimate, sigma = max(w,h)/40), each region is split "
+             f"into 1-3 colour classes in (L', a*, b*), and the painted bands - horizontal strips "
+             f"dominated by one paint family, found from the row profile of the paint fraction - are "
+             f"their own classes, worn paint included. The rock ceiling and the floor strip are "
+             f"detected and excluded: every colour percentage is relative to the wall only "
+             f"(wall = {res.wall_share_pct:.1f} % of the photo). There is no condition map yet. The shapes "
+             f"are the outlines of the color-class regions (k-means baseline). The geometry page shows only "
+             f"a lightness-based illumination estimate so far.")
     for f, title in (("01_original.jpg", "Photo"), ("02_colors.png", "Color classes"),
-                     ("03_condition.png", "Condition"), ("04_shapes.png", "Shapes"),
-                     ("05_geometry.png", "Geometry and illumination")):
+                     ("02_scene.png", "Scene regions"), ("03_condition.png", "Condition"),
+                     ("04_shapes.png", "Shapes"), ("05_geometry.png", "Geometry and illumination")):
         pdf.add_page()
         pdf.heading(title, size=13)
         pdf.image(str(out / f), w=180)
     pdf.add_page()
     pdf.heading("Shares", size=13)
+    pdf.line_text(f"Percentages are of the wall only (wall = {res.wall_share_pct:.1f} % of the photo; "
+                  f"ceiling and floor excluded).", size=9, h=5)
+    pdf.line_text("", h=3)
     for c in metrics["colors"]:
         pdf.line_text(f"{c['label']}  {c['name']}  {c['hex']}  {c['munsell']}  {c['percent']:.1f} %", size=9, h=5)
     cond_m = metrics["condition"]

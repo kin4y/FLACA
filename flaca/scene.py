@@ -14,13 +14,20 @@ photo into spatially coherent SCENE regions and only then looks at colour:
 2. Shadow correction. L' = L - smooth large-scale lightness, the same
    Gaussian estimate as the report's 05 page (sigma = max(w, h) / 40), so a
    band in the shadow is the same class as the same band in the light.
-3. Colour classes. Within each scene region the pixels are clustered in
+4. Painted bands. Wall paintings are organised in horizontal bands (a red
+   band, a blue-green band, ...). A worn band cannot be told from the
+   plaster by colour alone - its worn pixels sit between the intact paint
+   and the cream plaster in (L', a*, b*) - so the band's position
+   identifies it: a band is a run of rows dominated by one paint family
+   (warm red-brown/ochre, or blue-green), and each band becomes one class.
+   On a plain wall this step finds nothing.
+5. Colour classes. Within each scene region the non-band pixels are clustered in
    (L', a*, b*) with 1-3 k-means clusters (inertia elbow): a band in the
    shadow and the same band in the light are one class. A class's reported
    Lab is the mean photo colour of its pixels, so the name and the Munsell
    notation describe what is in the photo; the classes are named with
    flaca.names.name_clusters.
-4. Exclusions. A region that sits (up to one pixel row) entirely in the top
+6. Exclusions. A region that sits (up to one pixel row) entirely in the top
    strip y < 0.15 or the bottom strip y > 0.75 as one connected piece
    (>= 60 %) is the ceiling or the floor: excluded=true. Every class
    percentage is relative to the wall (the non-excluded pixels), which the
@@ -31,7 +38,7 @@ import cv2
 from dataclasses import dataclass
 from typing import List, Optional
 
-from scipy.ndimage import label as _nd_label
+from scipy.ndimage import binary_closing, label as _nd_label
 from sklearn.cluster import KMeans
 
 from . import features
@@ -47,11 +54,19 @@ STRIP_MIN = 0.995    # "entirely in the strip", up to one row of pixels
 SUBSAMPLE = 2_000_000  # k-means fits work on at most this many points
 _CONNECT4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.int32)
 
+# Painted-band detection (in shadow-corrected CIELab, the a* and b* axes):
+# "warm" is the red-brown/ochre paint, "green" the blue-green paint. The
+# cream plaster (a* ~ 0-1.5, b* ~ 12-17, b*/a* > 8) is neither.
+BAND_FAMILIES = ("warm", "green")
+BAND_CORE = 0.50   # a core row: more than this of the row's wall pixels of one family
+BAND_EXT = 0.25    # a band's run extends while its family stays dominant and above this
+BAND_CORE_FRACTION = 0.60  # at least this fraction of a run's rows must be core rows
+
 
 @dataclass
 class SceneClass:
     index: int
-    region: int
+    region: int           # -1 for a painted-band class (not a scene region)
     label: str
     count: int
     wall_count: int
@@ -61,6 +76,7 @@ class SceneClass:
     excluded: bool
     name: str = ""
     munsell: str = ""
+    band: str = ""        # "" or the paint family ("warm"/"green") of a band class
 
     @property
     def hex(self):
@@ -72,7 +88,7 @@ class SceneResult:
     labels: np.ndarray          # (h, w) int32, scene region id
     class_labels: np.ndarray    # (h, w) int32, final class id
     classes: List[SceneClass]
-    regions: List[dict]         # {name, percent (of the photo), excluded}
+    regions: List[dict]         # per region, top to bottom: {id, name, percent (of the photo), excluded}
     model: str
     token_size: Optional[int]   # DINOv2 input size used, None for the fallback
     k: int                      # number of scene regions
@@ -240,10 +256,11 @@ def _subsample(X, n, seed):
     return X[rng.choice(X.shape[0], n, replace=False)]
 
 
-def _fallback_scene(labc, seed=SEED):
-    """No DINOv2: k-means on the pixels' (L', a*, b*), same k criterion."""
-    h, w = labc.shape[:2]
-    X = np.ascontiguousarray(labc.reshape(-1, 3), np.float32)
+def _fallback_scene(labc_cie, seed=SEED):
+    """No DINOv2: k-means on the pixels' (L', a*, b*) in CIELab units,
+    same k criterion."""
+    h, w = labc_cie.shape[:2]
+    X = np.ascontiguousarray(labc_cie.reshape(-1, 3), np.float32)
     Xs = _subsample(X, SUBSAMPLE, seed)
     best_k, best_score, best_km = None, -1.0, None
     for k in K_CANDIDATES:
@@ -252,6 +269,88 @@ def _fallback_scene(labc, seed=SEED):
         if score > best_score:
             best_k, best_score, best_km = k, score, km
     return best_km.predict(X).reshape(h, w).astype(np.int32), best_k
+
+
+# --------------------------------------------------------------------------------------
+# Painted bands (horizontal strips dominated by one paint family)
+# --------------------------------------------------------------------------------------
+
+def _band_family_mask(a, b, family):
+    """(h, w) bool: the pixels of one paint family, in CIELab a*, b*.
+
+    "warm" = red-brown/ochre paint (a* clearly positive, not the cream
+    plaster's b*/a* > 8); "green" = blue-green paint (a* negative). The
+    thresholds leave the worn paint in (that is the point) and the cream
+    plaster out."""
+    if family == "warm":
+        return (a > 1.5) & (b > 0) & (b / np.maximum(a, 1e-3) < 8.0)
+    return (a < -1.0) & (b < 8.0)
+
+
+def _painted_bands(labc_cie, wall_mask, row_frac=1.0 / 200):
+    """The photo's horizontal painted bands, top to bottom.
+
+    Per row (in slices of row_frac of the height) the wall pixels are
+    counted per paint family; a band is a maximal run of rows where the
+    same family stays dominant (above BAND_EXT of the row's wall pixels)
+    and a core fraction of the run's rows (BAND_CORE_FRACTION of them) is
+    a core row (above BAND_CORE). The core fraction is what keeps a sharp
+    painted strip and rejects a diffuse tinted zone (e.g. the greenish
+    worn area low on the wall, where the green share climbs gradually).
+    Returns [(family, y0, y1)] with y0, y1 in image rows."""
+    h, w = wall_mask.shape[:2]
+    a = labc_cie[..., 1]
+    b = labc_cie[..., 2]
+    step = max(1, int(round(h * row_frac)))
+    nrow = (h + step - 1) // step
+    dom_f = np.full(nrow, -1)
+    dom_frac = np.zeros(nrow)
+    for f, family in enumerate(BAND_FAMILIES):
+        m = _band_family_mask(a, b, family) & wall_mask
+        for i in range(nrow):
+            r0, r1 = i * step, min((i + 1) * step, h)
+            n = int(wall_mask[r0:r1].sum())
+            if n == 0:
+                continue
+            # strict > keeps the first family on a tie; all-zero rows stay -1
+            s = float(m[r0:r1].sum())
+            if s / n > dom_frac[i]:
+                dom_f[i], dom_frac[i] = f, s / n
+    bands = []
+    i = 0
+    while i < nrow:
+        if dom_frac[i] > BAND_EXT:
+            f = dom_f[i]
+            j = i
+            while j + 1 < nrow and dom_f[j + 1] == f and dom_frac[j + 1] > BAND_EXT:
+                j += 1
+            if f >= 0:
+                n_rows = j - i + 1
+                n_core = int(np.sum(dom_frac[i:j + 1] > BAND_CORE))
+                if n_core >= BAND_CORE_FRACTION * n_rows:
+                    bands.append((BAND_FAMILIES[f], i * step, min((j + 1) * step, h)))
+            i = j + 1
+        else:
+            i += 1
+    return bands
+
+
+def _band_classes(bands, labc_cie, lab_photo, rgb, wall_mask):
+    """One class per detected band: the band's rows, its paint family, the
+    wall only, closed 3x3 (worn paint breaks up into small speckles)."""
+    h, w = wall_mask.shape[:2]
+    a = labc_cie[..., 1]
+    b = labc_cie[..., 2]
+    out = []
+    for family, y0, y1 in bands:
+        m = np.zeros((h, w), bool)
+        m[y0:y1, :] = True
+        m &= wall_mask & _band_family_mask(a, b, family)
+        m = binary_closing(m, structure=np.ones((3, 3)))
+        if int(m.sum()) < 0.002 * h * w:   # under 0.2 % of the photo: not a class
+            continue
+        out.append((family, m))
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -274,7 +373,8 @@ def pick_k_elbow(inertias):
 
 
 def _region_subclusters(X, seed):
-    """(labels, k): k-means with 1-3 clusters on the region's (L', a*, b*).
+    """(labels, k): k-means with 1-3 clusters on the region's (L', a*, b*)
+    in CIELab units (1 unit ~ 1 dE, so lightness and hue balance).
 
     The fit uses all of the region's pixels (up to SUBSAMPLE): fitting on a
     small subsample shifts the inertias enough to flip the elbow decision
@@ -320,6 +420,10 @@ def scene_map(rgb, seed=SEED):
     lab = lab_cv2(rgb)
     labc = lab.copy()
     labc[..., 0] -= shading(lab)
+    # CIELab units for the clustering: in cv2's 8-bit scale the L' axis is
+    # 2.55x heavier per CIE unit than the chroma axes, which makes the
+    # per-region split follow lightness instead of paint hue
+    labc_cie = cv2_lab_to_cielab(labc)
 
     feat = features.patch_features(rgb, size=features.DEFAULT_SIZE)
     token_size = features.DEFAULT_SIZE
@@ -333,7 +437,7 @@ def scene_map(rgb, seed=SEED):
         labels = _guided_upsample(grid, (h, w), labc[..., 0])
         model = features.MODEL_NAME
     else:
-        labels, k = _fallback_scene(labc, seed)
+        labels, k = _fallback_scene(labc_cie, seed)
         token_size = None
         model = "kmeans-lab (no DINOv2)"
 
@@ -344,25 +448,40 @@ def scene_map(rgb, seed=SEED):
     wall_mask = ~excl[labels]
     wall_total = int(wall_mask.sum())
 
-    flat_lab = labc.reshape(-1, 3)
+    flat_lab = labc_cie.reshape(-1, 3)
     flat_lab_photo = lab.reshape(-1, 3)
     flat_rgb = rgb.reshape(-1, 3)
     flat_wall = wall_mask.ravel()
     classes: List[SceneClass] = []
     class_id = np.full(h * w, -1, np.int32)
+
+    def _add_class(pix, region, excluded, band=""):
+        classes.append(SceneClass(
+            index=len(classes), region=region, label="", count=int(pix.size),
+            wall_count=int(flat_wall[pix].sum()), percent=0.0,
+            rgb=tuple(int(v) for v in flat_rgb[pix].mean(axis=0).round()),
+            lab=tuple(float(v) for v in cv2_lab_to_cielab(flat_lab_photo[pix].mean(axis=0))),
+            excluded=bool(excluded), band=band))
+        class_id[pix] = len(classes) - 1
+
+    # The painted bands first (each band is one class, worn paint included,
+    # which the per-region colour split cannot keep with its paint); the
+    # remaining wall pixels get the per-region sub-clusters.
+    band_mask = np.zeros(h * w, bool)
+    for family, m in _band_classes(_painted_bands(labc_cie, wall_mask),
+                                   labc_cie, lab, rgb, wall_mask):
+        pix = np.flatnonzero(m.ravel())
+        _add_class(pix, -1, False, family)
+        band_mask[pix] = True
+
     for c in range(n_k):
-        m = (labels == c).ravel()
+        m = (labels == c).ravel() & ~band_mask
         idx = np.flatnonzero(m)
+        if idx.size == 0:
+            continue
         sub, ksub = _region_subclusters(flat_lab[idx], seed)
         for s in range(ksub):
-            pix = idx[sub == s]
-            classes.append(SceneClass(
-                index=len(classes), region=c, label="", count=int(pix.size),
-                wall_count=int(flat_wall[pix].sum()), percent=0.0,
-                rgb=tuple(int(v) for v in flat_rgb[pix].mean(axis=0).round()),
-                lab=tuple(float(v) for v in cv2_lab_to_cielab(flat_lab_photo[pix].mean(axis=0))),
-                excluded=bool(excl[c])))
-            class_id[pix] = len(classes) - 1
+            _add_class(idx[sub == s], c, excl[c])
 
     wall_first = sorted([c for c in classes if not c.excluded],
                         key=lambda c: (-c.wall_count, -c.count))
@@ -382,6 +501,7 @@ def scene_map(rgb, seed=SEED):
     for c in sorted(range(n_k), key=lambda c: float((labels == c).nonzero()[0].mean())):
         role = roles[c]
         regions.append({
+            "id": c,
             "name": role if role else f"wall {j}",
             "percent": round(float((labels == c).sum()) / (h * w) * 100.0, 2),
             "excluded": bool(excl[c]),

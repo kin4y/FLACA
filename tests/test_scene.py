@@ -19,6 +19,11 @@ Two paths, tested at the strength each one deserves:
   therefore assert validity, determinism, region coherence and the band
   classes, with tolerances that hold with margin.
 
+Both paths also detect the photo's painted bands (runs of rows dominated
+by one paint family) and give each band its own class, worn pixels
+included: that is how a worn band stays a paint class instead of smearing
+into the plaster classes.
+
 The web-app test image has no torch and no model file, so the DINOv2 tests
 skip there; the fallback and helper tests run everywhere.
 """
@@ -237,6 +242,23 @@ def test_fallback_deterministic():
     assert [c.percent for c in r1.classes] == [c.percent for c in r2.classes]
 
 
+def test_fallback_bands_are_own_classes():
+    """The two paint bands each become one class (worn pixels included),
+    with the band's paint colour, as one connected strip."""
+    res = _fallback_scene()
+    bands = {c.band: c for c in res.classes if c.band}
+    assert set(bands) == {"warm", "green"}
+    red, green = bands["warm"], bands["green"]
+    assert red.lab[1] > 10 and _base(red.name) in RED_BASES
+    assert green.lab[1] < -10
+    for c, interior in ((red, RED_INTERIOR), (green, BG_INTERIOR)):
+        m = res.class_labels == c.index
+        assert m[interior].mean() > 0.85, f"class {c.label} misses its band interior"
+    assert scene.largest_cc(res.class_labels == red.index) > 0.8
+    assert scene.largest_cc(res.class_labels == green.index) > 0.8
+    _no_moss(res)
+
+
 # --------------------------------------------------------------------------------------
 # The DINOv2 scene (skips where torch or the weights are missing)
 # --------------------------------------------------------------------------------------
@@ -314,3 +336,17 @@ def test_dino_deterministic(dino_scene):
     again = scene.scene_map(scene_image())
     assert np.array_equal(dino_scene.class_labels, again.class_labels)
     assert [c.percent for c in dino_scene.classes] == [c.percent for c in again.classes]
+
+
+@NEEDS_MODEL
+def test_dino_bands_are_own_classes(dino_scene):
+    """The band classes come from the row profile, not the model: both bands
+    are single classes with the paint colours on the DINOv2 path too."""
+    bands = {c.band: c for c in dino_scene.classes if c.band}
+    assert "warm" in bands and "green" in bands
+    red, green = bands["warm"], bands["green"]
+    assert red.lab[1] > 5 and _base(red.name) in RED_BASES
+    assert green.lab[1] < 0
+    m = dino_scene.class_labels == red.index
+    assert m[RED_INTERIOR].mean() > 0.8
+    _no_moss(dino_scene)
