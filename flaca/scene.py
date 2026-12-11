@@ -249,6 +249,30 @@ def strip_roles(labels, top_frac=TOP_FRAC, bottom_frac=BOTTOM_FRAC,
     return roles
 
 
+def _region_entries(labels, roles):
+    """The per-region entries of SceneResult.regions, top to bottom.
+
+    A region left with zero pixels by the upsample and smoothing (a token
+    cluster dominated everywhere) has no classes and no map pixels, so it
+    is skipped instead of becoming a 0.0 % 'wall j' entry whose sort key
+    is the mean of an empty array."""
+    h, w = labels.shape
+    present = [c for c in range(int(labels.max()) + 1) if (labels == c).any()]
+    regions = []
+    j = 1  # "wall i" is numbered top to bottom over the non-excluded regions
+    for c in sorted(present, key=lambda c: float((labels == c).nonzero()[0].mean())):
+        role = roles[c]
+        regions.append({
+            "id": c,
+            "name": role if role else f"wall {j}",
+            "percent": round(float((labels == c).sum()) / (h * w) * 100.0, 2),
+            "excluded": role != "",
+        })
+        if not role:
+            j += 1
+    return regions
+
+
 def _subsample(X, n, seed):
     if X.shape[0] <= n:
         return X
@@ -495,18 +519,7 @@ def scene_map(rgb, seed=SEED):
     classes = ordered
     name_clusters(_Nameable(classes))
 
-    regions = []
-    j = 1  # "wall i" is numbered top to bottom over the non-excluded regions
-    for c in sorted(range(n_k), key=lambda c: float((labels == c).nonzero()[0].mean())):
-        role = roles[c]
-        regions.append({
-            "id": c,
-            "name": role if role else f"wall {j}",
-            "percent": round(float((labels == c).sum()) / (h * w) * 100.0, 2),
-            "excluded": bool(excl[c]),
-        })
-        if not role:
-            j += 1
+    regions = _region_entries(labels, roles)
 
     return SceneResult(labels=labels, class_labels=class_id.reshape(h, w), classes=classes,
                        regions=regions, model=model, token_size=token_size, k=n_k,

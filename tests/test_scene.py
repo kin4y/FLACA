@@ -179,6 +179,35 @@ def test_majority_smooth_removes_salt():
     assert (out == 1).all()
 
 
+def test_region_entries_skip_empty_regions():
+    """A region with zero pixels after the upsample and smoothing must not
+    become a 0.0 % 'wall j' entry (its sort key would be the mean of an
+    empty array)."""
+    labels = np.array([
+        [0, 0, 0],
+        [0, 2, 3],
+        [3, 3, 3],
+    ], np.int32)  # id 1 is missing
+    entries = scene._region_entries(labels, ["", "", "", ""])
+    assert [e["id"] for e in entries] == [0, 2, 3]
+    assert [e["name"] for e in entries] == ["wall 1", "wall 2", "wall 3"]
+    assert all(e["percent"] > 0 for e in entries)
+    assert sum(e["percent"] for e in entries) == pytest.approx(100.0, abs=0.1)
+
+
+def test_region_entries_order_and_roles():
+    labels = np.array([
+        [0, 0],
+        [1, 2],
+        [2, 2],
+        [2, 2],
+    ], np.int32)  # id 3 is missing; 0 on top, then 1, then 2
+    entries = scene._region_entries(labels, ["ceiling", "", "", ""])
+    assert [e["id"] for e in entries] == [0, 1, 2]
+    assert entries[0]["name"] == "ceiling" and entries[0]["excluded"]
+    assert [e["name"] for e in entries[1:]] == ["wall 1", "wall 2"]
+
+
 # --------------------------------------------------------------------------------------
 # The no-DINOv2 fallback: the full specification, on the deterministic path
 # --------------------------------------------------------------------------------------
@@ -282,6 +311,7 @@ def test_dino_scene_is_valid(dino_scene):
     assert res.labels.shape == (SIZE, SIZE)
     assert set(np.unique(res.labels)) == set(range(res.k))
     assert len(res.regions) == res.k
+    assert all(r["percent"] > 0 for r in res.regions)
     assert abs(sum(r["percent"] for r in res.regions) - 100.0) < 0.5
     # the wall mask excludes exactly the excluded regions
     excl = {i for i, r in enumerate(res.regions) if r["excluded"]}
