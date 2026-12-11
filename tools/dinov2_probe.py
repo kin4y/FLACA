@@ -87,8 +87,8 @@ def strip_check(labels_img, frac, side):
     mask = (labels_img == c)
     comp, _ = label(mask, structure=CONNECT4)
     sizes = np.bincount(comp[mask])[1:]
-    cc = float(sizes.max()) / mask.sum() * 100
-    in_pct = float(inside[c]) / totals[c] * 100
+    cc = float(sizes.max()) / mask.sum() * 100 if sizes.size else 0.0
+    in_pct = float(inside[c]) / max(int(totals[c]), 1) * 100
     return {"cluster": c, "share_pct": round(totals[c] / labels_img.size * 100, 2),
             "in_strip_pct": round(in_pct, 1),
             "strip_pixels_pct": round(inside[c] / in_strip.sum() * 100, 1),

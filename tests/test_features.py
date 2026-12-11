@@ -75,3 +75,13 @@ def test_deterministic_and_cached():
     assert features.cache_info() == 0
     f3 = features.patch_features(SMALL)  # recomputed, same values
     assert np.array_equal(f1, f3)
+
+
+@NEEDS_MODEL
+def test_returned_grid_is_a_copy():
+    """Mutating the result must not corrupt the cache (E-1 review, F2)."""
+    f1 = features.patch_features(SMALL)
+    f1[:] = 0.0
+    f2 = features.patch_features(SMALL)  # served from the cache
+    assert not np.all(f2 == 0)
+    features.cache_clear()

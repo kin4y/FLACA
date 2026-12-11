@@ -160,7 +160,8 @@ def patch_features(rgb, size=DEFAULT_SIZE):
     size x size (518 by default; 224 is also supported) and each
     (size/14) x (size/14) patch becomes one 384-d vector (final LayerNorm).
     Returns (size/14, size/14, 384) float32, or None when torch or the model
-    file is missing (see status()). Results are cached per image digest.
+    file is missing (see status()). Results are cached per image digest; the
+    returned array is a copy the caller may mutate.
     """
     if size not in SIZES:
         raise ValueError(f"size must be one of {SIZES}")
@@ -175,7 +176,7 @@ def patch_features(rgb, size=DEFAULT_SIZE):
     key = (digest, size)
     with _lock:
         if key in _cache:
-            return _cache[key]
+            return _cache[key].copy()
     import torch
     with torch.no_grad():
         out = model.get_intermediate_layers(_prepare(rgb, size), n=1, reshape=True, norm=True)
@@ -184,7 +185,8 @@ def patch_features(rgb, size=DEFAULT_SIZE):
         _cache[key] = feat
         while len(_cache) > _CACHE_MAX:
             _cache.pop(next(iter(_cache)))
-    return feat
+    # A copy: callers may mutate the result without corrupting the cache.
+    return feat.copy()
 
 
 def cache_clear():
