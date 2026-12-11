@@ -6,7 +6,8 @@ Writes, into --out:
   01_original.jpg    the photo, about 1600 px
   02_colors.png      the color classes (FLACA's k-means) as a map with a legend
   03_condition.png   the condition map: paint loss per band (flaca.condition)
-  04_shapes.png      outlines of the color regions on the photo
+  04_shapes.png      the painted shapes (bands, scallops, figures, stucco-lost
+                     edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   report.pdf         all of it in FLACA's report style, with the shares per class
   metrics.json       shares per class, run time, peak memory
@@ -32,11 +33,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import condition, scene  # noqa: E402
-from flaca.io import fit_size, load_picture, resize_labels, resize_rgb  # noqa: E402
-from flaca.names import name_clusters  # noqa: E402
-from flaca.params import ColorParams  # noqa: E402
-from flaca.pipeline import analyze_picture  # noqa: E402
+from flaca import condition, painted_shapes, scene  # noqa: E402
+from flaca.io import load_picture, resize_rgb  # noqa: E402
 
 DISPLAY_PX = 1600
 
@@ -65,14 +63,6 @@ def save_map(path, rgb_map, legend, title):
     plt.close(fig)
 
 
-def color_classes(path, k):
-    pic = load_picture(str(path))
-    t0 = time.perf_counter()
-    an = analyze_picture(pic, ColorParams(k=k, random_seed=42))
-    name_clusters(an.result)
-    return an, time.perf_counter() - t0
-
-
 def condition_map(rgb, scene_res):
     """The condition map hook: paint loss per band (flaca.condition),
     reusing the scene step's wall mask, band detection and shading."""
@@ -86,18 +76,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--k", type=int, default=8)
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
-    metrics = {"engine": "2026-12-11 (scene-aware color classes, paint-loss condition map; shapes from the k-means baseline)",
+    metrics = {"engine": "2026-12-11 (scene-aware color classes, paint-loss condition map, painted shapes)",
                "image": Path(args.image).name}
 
-    an, _t_an = color_classes(args.image, args.k)  # still used by 04 shapes
-    W, H = an.size
+    pic = load_picture(args.image)
+    W, H = pic.size
     dw, dh = display_size(W, H)
-    rgb = resize_rgb(an.picture.rgb, (dw, dh), an.picture.alpha)
+    rgb = resize_rgb(pic.rgb, (dw, dh), pic.alpha)
     Image.fromarray(rgb).save(out / "01_original.jpg", quality=88)
 
     # 02 colors: scene-aware classes (flaca.scene), each shown in its mean
@@ -169,24 +158,22 @@ def main():
         for r in cond_res.regions]
     metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
 
-    # 04 shapes: outlines of each color class's connected regions (speckles under 0.05 % left out)
-    import cv2
+    # 04 shapes: the painted shapes (bands, scallops, figures and the
+    # stucco-lost edges), each a contour of a paint-family mask, so the
+    # outlines follow the real painted boundaries (feedback of 2026-12-11)
     t0 = time.perf_counter()
-    labels = resize_labels(an.labels, (dw, dh), an.result.k)
-    shp = rgb.copy()
-    min_area = 0.0005 * dw * dh
-    n_shapes = 0
-    for c in an.clusters:
-        m = (labels == c.index).astype(np.uint8)
-        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cnts = [x for x in cnts if cv2.contourArea(x) >= min_area]
-        n_shapes += len(cnts)
-        edge = tuple(int(v) for v in (255 - np.array(c.rgb)) // 2 + 64)
-        cv2.drawContours(shp, cnts, -1, edge, 2)
-    save_map(out / "04_shapes.png", shp, [(f"{n_shapes} regions over 0.05 % of the image", (0, 0, 0))],
-             "Shapes: outlines of the color-class regions")
-    metrics["shapes"] = {"regions": n_shapes, "seconds": round(time.perf_counter() - t0, 2)}
+    shapes = painted_shapes.painted_shapes(rgb, res)
+    shp = painted_shapes.draw_shapes(rgb, shapes)
+    n_by_type = {t: sum(1 for s in shapes if s.type == t) for t in painted_shapes.TYPE_ORDER}
+    n_shapes = len(shapes)
+    save_map(out / "04_shapes.png", shp,
+             [(f"{t} {n_by_type[t]} outlines", painted_shapes.TYPE_COLORS[t])
+              for t in painted_shapes.TYPE_ORDER if n_by_type[t]],
+             f"Painted shapes ({n_shapes} outlines): the outlines follow the "
+             f"paint-family boundaries, not the color-class regions")
+    metrics["shapes"] = {"regions": n_shapes,
+                         "by_type": {t: n_by_type[t] for t in painted_shapes.TYPE_ORDER},
+                         "seconds": round(time.perf_counter() - t0, 2)}
 
     # 05 geometry: only an illumination estimate for now (large-scale lightness)
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
@@ -221,7 +208,9 @@ def main():
              f"photo). The condition map (flaca.condition) assigns every paint-region pixel to "
              f"intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
              f"shadow-corrected colour plus local texture; the stucco-lost zones count as loss. "
-             f"The shapes are the outlines of the color-class regions (k-means baseline). The "
+             f"The shapes (flaca.painted_shapes) outline the painted shapes - the bands, the "
+             f"scallops, the figures and the stucco-lost edges - each as a contour of its "
+             f"paint-family mask, so the outlines follow the real painted boundaries. The "
              f"geometry page shows only a lightness-based illumination estimate so far.")
     for f, title in (("01_original.jpg", "Photo"), ("02_colors.png", "Color classes"),
                      ("02_scene.png", "Scene regions"), ("03_condition.png", "Condition"),
