@@ -111,7 +111,7 @@ def done_when(shapes1, shapes2, refs, zone, wall_px, img_px, shapes_seconds):
     red_shapes = [s for s in shapes1
                   if s.type == painted_shapes.TYPE_BAND and s.band == "warm"
                   and red and red[0][0] - 5 <= s.contour[:, 0, 1].min()
-                  and s.contour[:, 0, 1].max() <= red[0][2] + 5]
+                  and s.contour[:, 0, 1].max() <= red[0][1] + 5]
     checks = []
     for s in red_shapes:
         m = red[0][2]
