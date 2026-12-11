@@ -56,6 +56,7 @@ MODEL_NAME = "scene+texture v1"
 # class ids in the label grid: 0 is the background (no painted region)
 BG, INTACT, LOSS, DARK, WHITE = 0, 1, 2, 3, 4
 CLASS_NAMES = {INTACT: "intact", LOSS: "loss", DARK: "dark patch", WHITE: "white deposit"}
+SHARE_KEYS = {INTACT: "intact_pct", LOSS: "loss_pct", DARK: "dark_pct", WHITE: "white_pct"}
 
 # prototype selection (all thresholds in CIELab units; t in CIE lightness)
 PAINT_CHROMA_PCT = 80     # paint core: the top 20 % of the family pixels by chroma
@@ -349,11 +350,11 @@ def condition_map(rgb, scene_res: Optional[SceneResult] = None):
         shares = {}
         for c in (INTACT, LOSS, DARK, WHITE):
             if c not in protos:
-                shares[f"{CLASS_NAMES[c]}_pct"] = 0.0
+                shares[SHARE_KEYS[c]] = 0.0
                 continue
             m = lm_r == c
             y = x[m]
-            shares[f"{CLASS_NAMES[c]}_pct"] = round(float(m.sum()) / n * 100.0, 2)
+            shares[SHARE_KEYS[c]] = round(float(m.sum()) / n * 100.0, 2)
             if int(m.sum()):
                 class_means[CLASS_NAMES[c]] = {
                     "n": int(m.sum()),
