@@ -4,7 +4,11 @@
 
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
-  02_colors.png      the color classes (FLACA's k-means) as a map with a legend
+  02_colors.png      the color classes (FLACA's k-means) as a map with a
+                     legend; with --learned-colour and the model files
+                     present (FLACA_MODELS_DIR/pixel-colour-v1), the
+                     learned palette (item E-10, off by default until it
+                     beats the baseline on the holdout score)
   03_condition.png   the condition map: paint loss per band
                      (flaca.condition); with --learned-condition and the
                      model files present (FLACA_MODELS_DIR/pixel-v1), the
@@ -14,7 +18,9 @@ Writes, into --out:
                      edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   labels/            the scorer's contract maps (condition.png, colour.png),
-                     at the 01_original.jpg size
+                     at the 01_original.jpg size. colour.png: the learned
+                     palette's ids 1..5 on the adopted condition result's
+                     intact paint, 0 elsewhere, when --learned-colour is on
   report.pdf         all of it in FLACA's report style, with the shares per class
   metrics.json       shares per class, run time, peak memory
 
@@ -149,28 +155,43 @@ def contract_labels(scene_res, cond_res):
     return cond, colour, _label_shares(cond, colour)
 
 
-def learned_condition_labels(rgb):
+def learned_condition_labels(rgb, feats=None):
     """The learned pixel model's condition labels (the contract's
     condition.png, ids 1-4), or None when the model is not present: the
     flaca.condition engine below takes over (the item's fallback).
 
     The 43 per-pixel features are written to a memmap in a temp dir and
     predicted in row chunks, so the working set stays small (item E-9).
+    feats: a precomputed (h, w, F) feature stack, shared with the colour
+    layer (item E-10); computed in a temp memmap when None.
     Returns (labels uint8 grid, spec).
     """
     model = pixel_model.load()
     if model is None:
         return None
     clf, spec = model
-    with tempfile.TemporaryDirectory(prefix="flaca_pixel_") as td:
-        feat_path = os.path.join(td, "features.mmap")
-        pixel_features.write_features_mmap(rgb, feat_path)
-        feats = pixel_features.read_features(feat_path, rgb.shape[:2])
-        labels = pixel_model.predict_rows(clf, feats)
-        size = int(spec.get("slic_size", 0))
-        if size:
-            labels = pixel_model.slic_cleanup(labels, rgb, size)
+    if feats is None:
+        with tempfile.TemporaryDirectory(prefix="flaca_pixel_") as td:
+            feat_path = os.path.join(td, "features.mmap")
+            pixel_features.write_features_mmap(rgb, feat_path)
+            feats = pixel_features.read_features(feat_path, rgb.shape[:2])
+    labels = pixel_model.predict_rows(clf, feats)
+    size = int(spec.get("slic_size", 0))
+    if size:
+        labels = pixel_model.slic_cleanup(labels, rgb, size)
     return labels.astype(np.uint8), spec
+
+
+def learned_colour_labels(clf, feats, intact, rgb, slic_size):
+    """The colour layer's grid (item E-10): palette ids 1..5 on the
+    adopted condition result's intact (1) pixels, 0 on loss, stains and
+    not-mural, with the spec's SLIC majority vote counting painted
+    pixels only (it never merges across non-intact pixels).
+    Returns an (h, w) uint8 grid."""
+    lab = pixel_model.predict_colour(clf, feats, np.asarray(intact, bool))
+    if slic_size:
+        lab = pixel_model.slic_cleanup(lab, rgb, int(slic_size))
+    return lab.astype(np.uint8)
 
 
 def main():
@@ -185,6 +206,13 @@ def main():
                          "fragmentation (<2.013) and run-time (<600 s) "
                          "gates, so the flaca.condition engine stays the "
                          "default until they pass.")
+    ap.add_argument("--learned-colour", action="store_true",
+                    help="use the learned pixel colour model for 02 and "
+                         "labels/colour.png when its files are present "
+                         "(FLACA_MODELS_DIR/pixel-colour-v1, item E-10): "
+                         "palette ids 1..5 on the adopted condition map's "
+                         "intact paint only, 0 elsewhere. Off by default "
+                         "until its scored run beats the baseline.")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -198,17 +226,12 @@ def main():
     rgb = resize_rgb(pic.rgb, (dw, dh), pic.alpha)
     Image.fromarray(rgb).save(out / "01_original.jpg", quality=88)
 
-    # 02 colors: scene-aware classes (flaca.scene), each shown in its mean
-    # photo colour; the percentages are of the painted wall (stucco-lost strips excluded)
+    # scene step (flaca.scene): the wall mask, per-region classes and the
+    # painted bands. 02_colors.png is rendered after the label step: the
+    # learned palette (item E-10) replaces the scene's per-region classes
+    # when --learned-colour is on
     t0 = time.perf_counter()
     res = scene.scene_map(rgb)
-    cmap = np.zeros((dh, dw, 3), np.uint8)
-    for c in res.classes:
-        cmap[res.class_labels == c.index] = c.rgb
-    legend = [(f"{c.label} {c.name} {c.percent:.1f} %{' (excluded)' if c.excluded else ''}", c.rgb)
-              for c in res.classes]
-    save_map(out / "02_colors.png", cmap, legend,
-             f"Color classes (scene-aware, {res.model}, k={res.k}), % of the wall, each in its mean color")
     metrics["colors"] = [{"label": c.label, "name": c.name, "hex": c.hex, "munsell": c.munsell,
                           "percent": round(c.percent, 2), "excluded": c.excluded,
                           "band": c.band or None} for c in res.classes]
@@ -248,70 +271,132 @@ def main():
     # on (--learned-condition) and its files are present
     # (FLACA_MODELS_DIR/pixel-v1, item E-9), else the paint-loss-per-band
     # engine (flaca.condition), reusing the scene step. The learned model's
-    # scored run beats the engine on mIoU (0.699/0.729 vs 0.401) but misses
-    # the fragmentation (<2.013) and run-time (<600 s) gates, so it stays
-    # an experiment off by default.
+    # scored run beats the engine on mIoU (0.729 vs 0.401) but misses the
+    # fragmentation (<2.013) gate, so it stays an experiment off by
+    # default. The 43-feature stack is computed once here and shared with
+    # the colour layer (item E-10) when either learned model is active.
     t0 = time.perf_counter()
     cond_res = None
     cond_lab, lspec = None, None
-    learned = learned_condition_labels(rgb) if args.learned_condition else None
-    if learned is not None:
-        cond_lab, lspec = learned
-        tint = rgb.astype(np.float32).copy()
-        for c in pixel_model.CONDITION_CLASSES:
-            m = cond_lab == c
-            if m.any():
-                tint[m] = 0.45 * rgb[m] + 0.55 * np.array(pixel_model.CONTRACT_COLORS[c], np.float32)
-        total = dh * dw
-        cond_shares = {pixel_model.CONTRACT_NAMES[c]: round(float((cond_lab == c).sum()) / total * 100.0, 2)
-                       for c in pixel_model.CONDITION_CLASSES}
-        save_map(out / "03_condition.png", tint.astype(np.uint8),
-                 [(f"{pixel_model.CONTRACT_NAMES[c]} {cond_shares[pixel_model.CONTRACT_NAMES[c]]:.1f} %",
-                   pixel_model.CONTRACT_COLORS[c]) for c in pixel_model.CONDITION_CLASSES],
-                 f"Condition (learned pixel model, {lspec['algorithm']}, SLIC {lspec['slic_size']}): % of the frame")
-        metrics["condition"] = {"model": f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']}",
-                                "percent": cond_shares}
-        metrics["condition_regions"] = []
-    else:
-        cond_res = condition_map(rgb, res)
-        tint = rgb.astype(np.float32).copy()
-        for c in CONDITION_CLASS_ORDER:
-            m = cond_res.labels == c
-            if m.any():
-                tint[m] = 0.45 * rgb[m] + 0.55 * np.array(condition.CLASS_COLORS[c], np.float32)
-        mapped = max(1, cond_res.mapped_px)
-        cond_shares = {condition.CLASS_NAMES[c]: round(float((cond_res.labels == c).sum()) / mapped * 100.0, 2)
-                       for c in CONDITION_CLASS_ORDER}
-        save_map(out / "03_condition.png", tint.astype(np.uint8),
-                 [(f"{condition.CLASS_NAMES[c]} {cond_shares[condition.CLASS_NAMES[c]]:.1f} %",
-                   condition.CLASS_COLORS[c]) for c in CONDITION_CLASS_ORDER],
-                 f"Condition ({cond_res.model}): paint loss per band, % of the mapped wall surface")
-        metrics["condition"] = {"model": cond_res.model, "percent": cond_shares}
-        metrics["condition_regions"] = [
-            {"region": r.name, "percent_of_wall": r.percent_of_wall,
-             "intact_pct": r.shares["intact_pct"], "loss_pct": r.shares["loss_pct"],
-             "dark_pct": r.shares["dark_pct"], "white_pct": r.shares["white_pct"]}
-            for r in cond_res.regions]
-    metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
+    colour_cmf = pixel_model.colour_load() if args.learned_colour else None
+    cond_will_run = args.learned_condition and pixel_model.status().get("available")
+    feats = None
+    td = None
+    if cond_will_run or colour_cmf is not None:
+        td = tempfile.TemporaryDirectory(prefix="flaca_pixel_")
+        feat_path = os.path.join(td.name, "features.mmap")
+        pixel_features.write_features_mmap(rgb, feat_path)
+        feats = pixel_features.read_features(feat_path, rgb.shape[:2])
+    try:
+        learned = learned_condition_labels(rgb, feats) if args.learned_condition else None
+        if learned is not None:
+            cond_lab, lspec = learned
+            tint = rgb.astype(np.float32).copy()
+            for c in pixel_model.CONDITION_CLASSES:
+                m = cond_lab == c
+                if m.any():
+                    tint[m] = 0.45 * rgb[m] + 0.55 * np.array(pixel_model.CONTRACT_COLORS[c], np.float32)
+            total = dh * dw
+            cond_shares = {pixel_model.CONTRACT_NAMES[c]: round(float((cond_lab == c).sum()) / total * 100.0, 2)
+                           for c in pixel_model.CONDITION_CLASSES}
+            save_map(out / "03_condition.png", tint.astype(np.uint8),
+                     [(f"{pixel_model.CONTRACT_NAMES[c]} {cond_shares[pixel_model.CONTRACT_NAMES[c]]:.1f} %",
+                       pixel_model.CONTRACT_COLORS[c]) for c in pixel_model.CONDITION_CLASSES],
+                     f"Condition (learned pixel model, {lspec['algorithm']}, SLIC {lspec['slic_size']}): % of the frame")
+            metrics["condition"] = {"model": f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']}",
+                                    "percent": cond_shares}
+            metrics["condition_regions"] = []
+        else:
+            cond_res = condition_map(rgb, res)
+            tint = rgb.astype(np.float32).copy()
+            for c in CONDITION_CLASS_ORDER:
+                m = cond_res.labels == c
+                if m.any():
+                    tint[m] = 0.45 * rgb[m] + 0.55 * np.array(condition.CLASS_COLORS[c], np.float32)
+            mapped = max(1, cond_res.mapped_px)
+            cond_shares = {condition.CLASS_NAMES[c]: round(float((cond_res.labels == c).sum()) / mapped * 100.0, 2)
+                           for c in CONDITION_CLASS_ORDER}
+            save_map(out / "03_condition.png", tint.astype(np.uint8),
+                     [(f"{condition.CLASS_NAMES[c]} {cond_shares[condition.CLASS_NAMES[c]]:.1f} %",
+                       condition.CLASS_COLORS[c]) for c in CONDITION_CLASS_ORDER],
+                     f"Condition ({cond_res.model}): paint loss per band, % of the mapped wall surface")
+            metrics["condition"] = {"model": cond_res.model, "percent": cond_shares}
+            metrics["condition_regions"] = [
+                {"region": r.name, "percent_of_wall": r.percent_of_wall,
+                 "intact_pct": r.shares["intact_pct"], "loss_pct": r.shares["loss_pct"],
+                 "dark_pct": r.shares["dark_pct"], "white_pct": r.shares["white_pct"]}
+                for r in cond_res.regions]
+        metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
 
-    # labels: the scorer's contract maps (labels/condition.png, labels/colour.png).
-    # condition.png is the learned model's grid when it is present (the same
-    # grid as 03), else the engine's mapping; colour.png is one id per scene
-    # class on the adopted condition's intact (1) pixels
-    t0 = time.perf_counter()
-    if cond_lab is not None:
-        colour_lab = contract_colour_grid(res, cond_lab == 1)
+        # labels: the scorer's contract maps (labels/condition.png,
+        # labels/colour.png). condition.png is the learned model's grid
+        # when it is present (the same grid as 03), else the engine's
+        # mapping. colour.png (item E-10): the learned palette's ids 1..5
+        # on the adopted condition output's intact (1) pixels, 0
+        # elsewhere, when --learned-colour is on; else one id per scene
+        # class on the intact pixels
+        t0 = time.perf_counter()
+        adopted = cond_lab if cond_lab is not None else contract_condition_grid(res, cond_res)
+        if cond_lab is None:
+            cond_lab = adopted
+        colour_model_str = None
+        if colour_cmf is not None and feats is not None:
+            clf_c, cspec = colour_cmf
+            colour_lab = learned_colour_labels(clf_c, feats, adopted == 1, rgb,
+                                               int(cspec.get("slic_size", 0)))
+            colour_model_str = f"pixel-colour-v1 ({cspec['algorithm']}, SLIC {cspec['slic_size']})"
+            metrics["colour_model"] = {"algorithm": cspec["algorithm"],
+                                       "slic_size": int(cspec.get("slic_size", 0))}
+        else:
+            colour_lab = contract_colour_grid(res, adopted == 1)
         label_shares = _label_shares(cond_lab, colour_lab)
-        metrics["labels_model"] = f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']})"
-    else:
-        cond_lab, colour_lab, label_shares = contract_labels(res, cond_res)
-        metrics["labels_model"] = "engine"
-    labels_dir = out / "labels"
-    labels_dir.mkdir(exist_ok=True)
-    Image.fromarray(cond_lab).save(labels_dir / "condition.png")
-    Image.fromarray(colour_lab).save(labels_dir / "colour.png")
-    metrics["labels"] = label_shares
-    metrics["labels_seconds"] = round(time.perf_counter() - t0, 2)
+        parts = [f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']})" if lspec else "engine"]
+        if colour_model_str:
+            parts.append(colour_model_str)
+        metrics["labels_model"] = " + ".join(parts)
+        labels_dir = out / "labels"
+        labels_dir.mkdir(exist_ok=True)
+        Image.fromarray(cond_lab).save(labels_dir / "condition.png")
+        Image.fromarray(colour_lab).save(labels_dir / "colour.png")
+        metrics["labels"] = label_shares
+        metrics["labels_seconds"] = round(time.perf_counter() - t0, 2)
+
+        # 02 colors: the learned palette when switched on (02 and
+        # labels/colour.png are this one consistent palette, item E-10),
+        # else the scene-aware classes, each shown in its mean photo
+        # colour, percentages of the painted wall
+        t0 = time.perf_counter()
+        if colour_model_str:
+            total = dh * dw
+            cmap = np.full((dh, dw, 3), pixel_model.COLOUR_NOT_PAINT_RGB, np.uint8)
+            for c in pixel_model.COLOUR_CLASSES:
+                cmap[colour_lab == c] = pixel_model.COLOUR_RGB[c]
+            legend = [(f"{pixel_model.COLOUR_NAMES[c]} {100.0 * float((colour_lab == c).sum()) / total:.1f} %",
+                       pixel_model.COLOUR_RGB[c]) for c in pixel_model.COLOUR_CLASSES]
+            legend.append((f"not paint {100.0 * float((colour_lab == 0).sum()) / total:.1f} %",
+                           pixel_model.COLOUR_NOT_PAINT_RGB))
+            save_map(out / "02_colors.png", cmap, legend,
+                     "Colour palette (learned model, intact paint only): % of the frame")
+            metrics["colors_learned"] = [
+                {"id": 0, "name": "not paint",
+                 "hex": "#%02x%02x%02x" % pixel_model.COLOUR_NOT_PAINT_RGB,
+                 "percent": round(100.0 * float((colour_lab == 0).sum()) / total, 2)}] + [
+                {"id": c, "name": pixel_model.COLOUR_NAMES[c],
+                 "hex": "#%02x%02x%02x" % tuple(pixel_model.COLOUR_RGB[c]),
+                 "percent": round(100.0 * float((colour_lab == c).sum()) / total, 2)}
+                for c in pixel_model.COLOUR_CLASSES]
+        else:
+            cmap = np.zeros((dh, dw, 3), np.uint8)
+            for c in res.classes:
+                cmap[res.class_labels == c.index] = c.rgb
+            legend = [(f"{c.label} {c.name} {c.percent:.1f} %{' (excluded)' if c.excluded else ''}", c.rgb)
+                      for c in res.classes]
+            save_map(out / "02_colors.png", cmap, legend,
+                     f"Color classes (scene-aware, {res.model}, k={res.k}), % of the wall, each in its mean color")
+        metrics["colors02_seconds"] = round(time.perf_counter() - t0, 2)
+    finally:
+        if td is not None:
+            td.cleanup()
 
     # 04 shapes: the painted shapes (bands, scallops, figures and the
     # stucco-lost edges), each a contour of a paint-family mask, so the
@@ -362,16 +447,30 @@ def main():
         cond_sentence = ("The condition map (flaca.condition) assigns every paint-region pixel to "
                          "intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
                          "shadow-corrected colour plus local texture; the stucco-lost zones count as loss.")
-    pdf.para(f"Color classes are scene-aware (flaca.scene, engine: {res.model}): scene regions come from "
-             f"clustering DINOv2 patch features (k={res.k}), the lightness is shadow-corrected "
-             f"(L' = L minus the smooth shading estimate, sigma = max(w,h)/40), each region is split "
-             f"into 1-3 colour classes in (L', a*, b*), and the painted bands - horizontal strips "
-             f"dominated by one paint family, found from the row profile of the paint fraction - are "
-             f"their own classes, worn paint included. The top and bottom zones, where the "
-             f"stucco is completely lost, are part of the wall (checked by the person), not a "
-             f"ceiling or a floor: they are excluded from the colour percentages, which are "
-             f"relative to the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
-             f"photo). {cond_sentence} "
+    if "colour_model" in metrics:
+        cm = metrics["colour_model"]
+        colour_sentence = (f"Color classes are the learned palette (flaca.pixel_model colour layer, "
+                           f"{cm['algorithm']}, SLIC {cm['slic_size']}, item E-10): five pigment ids "
+                           f"(1 darker blue, 2 lighter blue, 3 turquoise, 4 light brown, "
+                           f"5 dark brown/red) predicted per pixel on the 43 feature bank, trained "
+                           f"only on intact paint with a paint colour in the two train strips. Ids "
+                           f"1-5 are written only where the adopted condition map calls the paint "
+                           f"intact; loss, stains and not-mural are not paint (0). 02_colors.png and "
+                           f"labels/colour.png use this one consistent palette; the percentages are "
+                           f"of the frame. The scene step (flaca.scene, {res.model}) still provides "
+                           f"the wall mask and the painted shapes.")
+    else:
+        colour_sentence = (f"Color classes are scene-aware (flaca.scene, engine: {res.model}): scene regions come from "
+                           f"clustering DINOv2 patch features (k={res.k}), the lightness is shadow-corrected "
+                           f"(L' = L minus the smooth shading estimate, sigma = max(w,h)/40), each region is split "
+                           f"into 1-3 colour classes in (L', a*, b*), and the painted bands - horizontal strips "
+                           f"dominated by one paint family, found from the row profile of the paint fraction - are "
+                           f"their own classes, worn paint included. The top and bottom zones, where the "
+                           f"stucco is completely lost, are part of the wall (checked by the person), not a "
+                           f"ceiling or a floor: they are excluded from the colour percentages, which are "
+                           f"relative to the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
+                           f"photo).")
+    pdf.para(f"{colour_sentence} {cond_sentence} "
              f"The shapes (flaca.painted_shapes) outline the painted shapes - the bands, the "
              f"scallops, the figures and the stucco-lost edges - each as a contour of its "
              f"paint-family mask, so the outlines follow the real painted boundaries. The "
@@ -384,12 +483,20 @@ def main():
         pdf.image(str(out / f), w=180)
     pdf.add_page()
     pdf.heading("Shares", size=13)
-    pdf.line_text(f"Percentages are of the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
-                  f"photo; the stucco-lost zones are excluded from the colour percentages and "
-                  f"counted as loss on the condition map).", size=9, h=5)
-    pdf.line_text("", h=3)
-    for c in metrics["colors"]:
-        pdf.line_text(f"{c['label']}  {c['name']}  {c['hex']}  {c['munsell']}  {c['percent']:.1f} %", size=9, h=5)
+    if metrics.get("colors_learned"):
+        pdf.line_text("The colour palette percentages are of the frame (0 = not paint: plaster, "
+                      "stains, not mural); the condition map counts the stucco-lost zones as not "
+                      "mural.", size=9, h=5)
+        pdf.line_text("", h=3)
+        for c in metrics["colors_learned"]:
+            pdf.line_text(f"{c['id']}  {c['name']}  {c['hex']}  {c['percent']:.1f} % of the frame", size=9, h=5)
+    else:
+        pdf.line_text(f"Percentages are of the painted wall only (wall = {res.wall_share_pct:.1f} % of the "
+                      f"photo; the stucco-lost zones are excluded from the colour percentages and "
+                      f"counted as loss on the condition map).", size=9, h=5)
+        pdf.line_text("", h=3)
+        for c in metrics["colors"]:
+            pdf.line_text(f"{c['label']}  {c['name']}  {c['hex']}  {c['munsell']}  {c['percent']:.1f} %", size=9, h=5)
     cond_m = metrics["condition"]
     pdf.line_text("", h=3)
     cond_basis = ("% of the frame" if lspec else
