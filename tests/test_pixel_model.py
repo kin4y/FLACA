@@ -249,3 +249,136 @@ def test_save_load_roundtrip_and_status(tmp_path, monkeypatch):
         json.dump(old, f)
     assert pm.load() is None
     assert pm.status()["available"] is False
+
+
+# --------------------------------------------------------------------------------------
+# The colour layer (item E-10)
+# --------------------------------------------------------------------------------------
+
+def test_colour_training_mask_only_intact_paint_pixels():
+    cond = np.array([1, 1, 2, 3, 4, 1, 1, 1, 2, 1], np.int32)
+    colour = np.array([1, 5, 1, 2, 3, 6, 7, 0, 2, 3], np.int32)
+    m = pm.colour_training_mask(cond, colour)
+    # intact (cond 1) with a paint id 1..5 only
+    assert list(m) == [True, True, False, False, False, False, False, False, False, True]
+    # cond 1 with the scene-region ids 6 (gray) and 7 (not paint) is NOT
+    # trainable: those classes must never become paint ids (item E-10)
+    assert not pm.colour_training_mask(np.array([1, 1]), np.array([6, 7])).any()
+    # the contract's 0 (unknown/edge) is never trainable
+    assert not pm.colour_training_mask(np.array([1]), np.array([0]))[0]
+    # works on 2-D masks too
+    m2 = pm.colour_training_mask(np.array([[1, 2]]), np.array([[1, 3]]))
+    assert list(m2) == [True, False]
+
+
+def test_colour_iou_oracle_sits_at_the_contract_ceiling():
+    # the scorer's colour classes are 1..7; the contract forbids
+    # predicting 6 (gray) and 7 (not paint) - colour 0 on loss, stains
+    # and not-mural - so even an oracle that gets every intact-paint
+    # pixel right caps at a 5/7 mean IoU
+    h, w = 14, 16
+    cond = np.zeros((h, w), np.int32)
+    truth = np.zeros((h, w), np.int32)
+    cond[0:10, :] = 1                          # the intact rows
+    for c in range(5):                         # all five paint classes present
+        truth[2 * c:2 * c + 2, :] = c + 1
+    truth[10:12, :] = 6
+    truth[12:14, :] = 7
+    va = np.zeros((h, w), bool)
+    va[:, 8:] = True
+    pred = np.where(va & (cond == 1), truth, 0).astype(np.int32)
+    r = pm.validation_iou(pred, truth, va, classes=pm.SCORER_COLOUR_CLASSES)
+    assert r[1] == r[2] == r[3] == r[4] == r[5] == 1.0
+    assert r[6] == 0.0 and r[7] == 0.0         # 6/7 can never be predicted
+    assert r["mIoU"] == pytest.approx(5 / 7)
+    # the scorer's 7-class scheme is what the colour layer validates with
+    assert set(pm.SCORER_COLOUR_CLASSES) == {1, 2, 3, 4, 5, 6, 7}
+
+
+def test_predict_colour_only_on_the_intact_pixels():
+    X, y = _blobs(2000, d=43)
+    clf = pm.fit_model("logreg", X, y)
+    h, w = 40, 50
+    feats = np.ascontiguousarray(X[:h * w].reshape(h, w, 43), np.float32)
+    intact = np.zeros((h, w), bool)
+    intact[5:20, 10:40] = True
+    out = pm.predict_colour(clf, feats, intact, row_chunk=7)
+    assert out.shape == (h, w) and out.dtype == np.int32
+    assert (out[~intact] == 0).all()               # 0 on loss, stains, not mural
+    sub = out[intact]
+    direct = clf.predict(np.ascontiguousarray(feats[intact]))
+    assert np.array_equal(sub, direct)
+    assert set(np.unique(out)) <= {0, 1, 2, 3, 4}
+    # a frame with no intact paint at all comes back all 0, no crash
+    assert not pm.predict_colour(clf, feats, np.zeros((h, w), bool)).any()
+    # a flat (h*w,) intact mask is accepted
+    out2 = pm.predict_colour(clf, feats, intact.ravel(), row_chunk=9)
+    assert np.array_equal(out, out2)
+
+
+def test_colour_slic_vote_never_crosses_the_non_intact_pixels():
+    rgb = synth.gradient(w=160, h=160)
+    lab = np.zeros((160, 160), np.int32)
+    lab[20:80, 20:80] = 1                          # 60x60 of class 1
+    lab[80:140, 20:80] = 2                         # 60x60 of class 2
+    out = pm.slic_cleanup(lab, rgb, 400)           # one superpixel for all
+    # the majority over the PAINTED pixels decides (3600 vs 3600 is a tie
+    # -> the smaller id), and the non-intact (0) pixels stay 0: the vote
+    # never merges across loss, stains or not-mural (item E-10)
+    assert (out[lab > 0] == 1).all()
+    assert (out[lab == 0] == 0).all()
+    # with a majority, the minority painted block is cleaned to the winner
+    lab2 = np.zeros((160, 160), np.int32)
+    lab2[20:120, 20:120] = 3
+    lab2[100:120, 100:120] = 4                      # a small 20x20 class-4 patch
+    out2 = pm.slic_cleanup(lab2, rgb, 400)
+    assert (out2[lab2 > 0] == 3).all()
+    assert (out2[lab2 == 0] == 0).all()
+    # size 0: untouched
+    assert np.array_equal(pm.slic_cleanup(lab, rgb, 0), lab)
+
+
+def test_colour_save_load_roundtrip_and_status(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    assert pm.colour_load() is None
+    assert pm.colour_status()["available"] is False
+    X, y = _blobs(1500, d=6)
+    clf = pm.fit_model("logreg", X, y)
+    d = pm.colour_model_dir()
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(clf, os.path.join(d, "model.joblib"))
+    spec = {"version": pm.COLOUR_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "algorithm": "logreg", "slic_size": 8,
+            "n_features": pixel_features.N_FEATURES,
+            "feature_names": list(pixel_features.FEATURE_NAMES),
+            "classes": list(pm.COLOUR_CLASSES)}
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(spec, f)
+    got = pm.colour_load()
+    assert got is not None
+    clf2, spec2 = got
+    assert np.array_equal(clf2.predict(X), clf.predict(X))
+    assert spec2["slic_size"] == 8
+    st = pm.colour_status()
+    assert st["available"] is True and st["algorithm"] == "logreg" and st["slic_size"] == 8
+    # the two layers coexist: a condition spec in the other dir is
+    # unaffected, and a condition spec here must not load as a colour model
+    with open(os.path.join(d, "spec.json")) as f:
+        old = json.load(f)
+    old["version"] = pm.PIXEL_VERSION
+    old["classes"] = list(pm.CONDITION_CLASSES)
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(old, f)
+    assert pm.colour_load() is None
+    assert pm.colour_status()["available"] is False
+    # a stale feature bank is refused like for the condition layer
+    with open(os.path.join(d, "spec.json")) as f:
+        old = json.load(f)
+    old["version"] = pm.COLOUR_VERSION
+    old["classes"] = list(pm.COLOUR_CLASSES)
+    old["n_features"] = 99
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(old, f)
+    assert pm.colour_load() is None

@@ -35,6 +35,76 @@ CONDITION_CLASSES = (1, 2, 3, 4)
 CONTRACT_NAMES = {1: "intact paint", 2: "paint loss", 3: "stain/deposit", 4: "not mural"}
 CONTRACT_COLORS = {1: (40, 40, 40), 2: (255, 200, 0), 3: (120, 0, 160), 4: (128, 128, 128)}
 
+# --------------------------------------------------------------------------------------
+# The colour layer (item E-10): the mural's own palette, on intact paint only
+# --------------------------------------------------------------------------------------
+
+COLOUR_VERSION = "pixel-colour-v1"
+COLOUR_CLASSES = (1, 2, 3, 4, 5)        # the draft's paint ids, kept as-is (stable)
+# the scorer's seven colour classes: we may only predict 1..5 (and 0), so the
+# truth's 6 (gray / not-mural) and 7 (not paint) score IoU 0 by construction
+SCORER_COLOUR_CLASSES = (1, 2, 3, 4, 5, 6, 7)
+INTACT_CONDITION = 1                    # the condition id the colour layer paints on
+
+# ONE consistent palette: the ids' display colours for 02_colors.png and the
+# legend. The paint ids use the train draft's own colours (classes.json), so
+# the map a person sees matches the label semantics the scorer reads; 0 takes
+# the draft's not-paint colour.
+COLOUR_NAMES = {1: "darker blue", 2: "lighter blue", 3: "turquoise",
+                4: "light brown", 5: "dark brown / red"}
+COLOUR_RGB = {1: (31, 58, 147), 2: (127, 179, 230), 3: (23, 190, 207),
+              4: (224, 176, 96), 5: (140, 45, 45)}
+COLOUR_NOT_PAINT_RGB = (255, 245, 220)   # 0: not paint (plaster, stains, not mural)
+
+
+def colour_model_dir():
+    """Where the colour model lives: $FLACA_MODELS_DIR/pixel-colour-v1 (or the
+    repo's models/ dir). Separate from the condition model: the two layers are
+    trained, selected and versioned independently."""
+    base = os.environ.get("FLACA_MODELS_DIR") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+    return os.path.join(base, COLOUR_VERSION)
+
+
+def _colour_spec_path():
+    return os.path.join(colour_model_dir(), "spec.json")
+
+
+def _colour_model_path():
+    return os.path.join(colour_model_dir(), "model.joblib")
+
+
+def _colour_spec_ok(spec):
+    return (spec.get("version") == COLOUR_VERSION
+            and spec.get("features_version") == pixel_features.FEATURES_VERSION
+            and spec.get("n_features") == pixel_features.N_FEATURES
+            and spec.get("feature_names") == list(pixel_features.FEATURE_NAMES)
+            and spec.get("classes") == list(COLOUR_CLASSES))
+
+
+def colour_status():
+    """For the UI and the report: is the colour model present and loadable?"""
+    if not (os.path.exists(_colour_spec_path()) and os.path.exists(_colour_model_path())):
+        return {"available": False, "dir": colour_model_dir()}
+    with open(_colour_spec_path()) as f:
+        spec = json.load(f)
+    return {"available": bool(_colour_spec_ok(spec)),
+            "algorithm": spec.get("algorithm"),
+            "slic_size": spec.get("slic_size"),
+            "dir": colour_model_dir()}
+
+
+def colour_load():
+    """(classifier, spec) of the saved colour model, or None when it is absent
+    or stale: the caller then falls back to the engine's colour classes."""
+    if not (os.path.exists(_colour_spec_path()) and os.path.exists(_colour_model_path())):
+        return None
+    with open(_colour_spec_path()) as f:
+        spec = json.load(f)
+    if not _colour_spec_ok(spec):
+        return None
+    return joblib.load(_colour_model_path()), spec
+
 
 def model_dir():
     """Where the model lives: $FLACA_MODELS_DIR/pixel-v1 (or the repo's
@@ -100,6 +170,29 @@ def predict_rows(clf, feats, row_chunk=128):
     for r0 in range(0, h, row_chunk):
         r1 = min(h, r0 + row_chunk)
         out[r0:r1] = clf.predict(np.ascontiguousarray(feats[r0:r1].reshape(-1, f))).reshape(r1 - r0, w)
+    return out
+
+
+def predict_colour(clf, feats, intact, row_chunk=128):
+    """Predict the palette ids (1..5) on the intact paint pixels only.
+
+    intact: (h, w) bool, the adopted condition result's intact (1) pixels.
+    The contract (item E-10) writes colour 0 on loss, stains and
+    not-mural, so the colour model is only asked about the pixels the
+    condition model calls intact paint; rows without intact pixels are
+    skipped entirely, so the model never pays for the rest of the frame.
+    Returns an (h, w) int32 grid, 0 off `intact`."""
+    feats = np.asarray(feats)
+    h, w, f = feats.shape
+    intact = np.asarray(intact, bool).reshape(h, w)
+    out = np.zeros((h, w), np.int32)
+    for r0 in range(0, h, row_chunk):
+        r1 = min(h, r0 + row_chunk)
+        sub = intact[r0:r1]
+        if not sub.any():
+            continue
+        X = np.ascontiguousarray(feats[r0:r1][sub])
+        out[r0:r1][sub] = clf.predict(X)
     return out
 
 
@@ -210,6 +303,19 @@ def training_mask(y):
     strips the truth labels as not-mural (4), and every such 0 pixel
     costs its truth class in the scorer's mIoU."""
     return np.asarray(y) > 0
+
+
+def colour_training_mask(cond, colour):
+    """Row mask of the trainable colour pixels (item E-10): intact paint
+    (condition 1) whose draft colour is a paint id 1..5.
+
+    The scene-region ids 6 (gray / not-mural) and 7 (not paint) never
+    become paint ids, and neither does the contract's 0 (unknown, mask
+    edges): training on them would teach the model to call plaster or
+    stucco a pigment, which the contract forbids (colour 0 there)."""
+    cond = np.asarray(cond).ravel()
+    colour = np.asarray(colour).ravel()
+    return (cond == INTACT_CONDITION) & (colour >= 1) & (colour <= 5)
 
 
 def iou_per_class(pred, truth, classes=CONDITION_CLASSES):
