@@ -8,9 +8,11 @@ cross-strip validation table). The env var is read at call time so tests
 and the lab can point it anywhere; without it the repo's models/ dir is
 used, the flaca.smart pattern.
 
-The daily report treats the model as an optional condition engine: when
-the files are missing, load() returns None and the caller falls back to
-flaca.condition, so the app and the report work without it.
+The daily report treats the model as an experiment: it is used for 03
+and labels/condition.png only with an explicit switch and the files
+present; otherwise (or when load() returns None on missing/stale files)
+the flaca.condition engine takes over, so the app and the report work
+without the model.
 """
 import json
 import os
@@ -53,6 +55,7 @@ def _model_path():
 
 def _spec_ok(spec):
     return (spec.get("version") == PIXEL_VERSION
+            and spec.get("features_version") == pixel_features.FEATURES_VERSION
             and spec.get("n_features") == pixel_features.N_FEATURES
             and spec.get("feature_names") == list(pixel_features.FEATURE_NAMES))
 
@@ -223,6 +226,20 @@ def iou_per_class(pred, truth, classes=CONDITION_CLASSES):
         out[int(c)] = float((p & t).sum()) / union if union else 0.0
     out["mIoU"] = float(np.mean([out[c] for c in classes]))
     return out
+
+
+def validation_iou(pred, truth, valid, classes=CONDITION_CLASSES):
+    """Per-class IoU of the cross-strip folds, on the validating strip only.
+
+    valid: bool mask over the flat frame, True on the held-out strip's
+    pixels. The model was fit on the other strip, so scoring it there too
+    (the full-frame iou_per_class on a prediction map that is 0 off the
+    held-out strip) drags every fold toward the fit strip's guaranteed
+    errors: an oracle held-out prediction would score ~0.5 instead of 1.0.
+    The item's protocol is one direction = the held-out strip only."""
+    valid = np.asarray(valid).ravel().astype(bool)
+    return iou_per_class(np.asarray(pred).ravel()[valid],
+                         np.asarray(truth).ravel()[valid], classes)
 
 
 # --------------------------------------------------------------------------------------

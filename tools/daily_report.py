@@ -5,9 +5,11 @@
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
   02_colors.png      the color classes (FLACA's k-means) as a map with a legend
-  03_condition.png   the condition map: the learned pixel model (item E-9)
-                     when its files are present, else paint loss per band
-                     (flaca.condition)
+  03_condition.png   the condition map: paint loss per band
+                     (flaca.condition); with --learned-condition and the
+                     model files present (FLACA_MODELS_DIR/pixel-v1), the
+                     learned pixel model (item E-9, off by default until
+                     its fragmentation and run-time gates are met)
   04_shapes.png      the painted shapes (bands, scallops, figures, stucco-lost
                      edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
@@ -175,6 +177,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--learned-condition", action="store_true",
+                    help="use the learned pixel condition model for 03 and "
+                         "labels/condition.png when its files are present "
+                         "(FLACA_MODELS_DIR/pixel-v1, item E-9). Off by "
+                         "default: the model's scored run still misses the "
+                         "fragmentation (<2.013) and run-time (<600 s) "
+                         "gates, so the flaca.condition engine stays the "
+                         "default until they pass.")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -234,13 +244,17 @@ def main():
     save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
              f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted in the paint percentages")
 
-    # 03 condition: the learned pixel model when its files are present
+    # 03 condition: the learned pixel model only when explicitly switched
+    # on (--learned-condition) and its files are present
     # (FLACA_MODELS_DIR/pixel-v1, item E-9), else the paint-loss-per-band
-    # engine (flaca.condition), reusing the scene step
+    # engine (flaca.condition), reusing the scene step. The learned model's
+    # scored run beats the engine on mIoU (0.699/0.729 vs 0.401) but misses
+    # the fragmentation (<2.013) and run-time (<600 s) gates, so it stays
+    # an experiment off by default.
     t0 = time.perf_counter()
     cond_res = None
     cond_lab, lspec = None, None
-    learned = learned_condition_labels(rgb)
+    learned = learned_condition_labels(rgb) if args.learned_condition else None
     if learned is not None:
         cond_lab, lspec = learned
         tint = rgb.astype(np.float32).copy()

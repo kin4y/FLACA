@@ -78,6 +78,36 @@ def test_iou_per_class_ignores_the_truths_zero_pixels():
     assert pm.iou_per_class(pred0, truth)[1] == 0.0
 
 
+def test_validation_iou_scores_only_the_held_out_strip():
+    # the cross-strip protocol (item E-9): each fold is scored on the
+    # held-out strip only. All four classes are present on both strips;
+    # pred is an oracle on the validating strip and 0 on the fit strip.
+    h, w = 8, 16
+    truth = np.zeros((h, w), np.int32)
+    truth[0:2, :] = 1
+    truth[2:4, :] = 2
+    truth[4:6, :] = 3
+    truth[6:8, :] = 4
+    # right strip held out
+    va_r = np.zeros((h, w), bool)
+    va_r[:, 8:] = True
+    pred = np.where(va_r, truth, 0).astype(np.int32)
+    r = pm.validation_iou(pred, truth, va_r)
+    assert r["mIoU"] == 1.0                 # the oracle scores a perfect fold
+    assert r[1] == r[2] == r[3] == r[4] == 1.0
+    # left strip held out: the same oracle property
+    va_l = np.zeros((h, w), bool)
+    va_l[:, :8] = True
+    pred_l = np.where(va_l, truth, 0).astype(np.int32)
+    assert pm.validation_iou(pred_l, truth, va_l)["mIoU"] == 1.0
+    # the pre-fix full-frame evaluation scores the fit strip's zeros too,
+    # so the same oracle lands at 0.5 - the regression that review E-9-1
+    # (F1) caught in tools/train_pixel.py
+    r_all = pm.iou_per_class(pred, truth)
+    assert r_all["mIoU"] == pytest.approx(0.5)
+    assert r_all["mIoU"] < 1.0
+
+
 def test_training_mask_excludes_the_unknown_class():
     y = np.array([0, 1, 2, 0, 3, 4, 1, 0], np.int32)
     m = pm.training_mask(y)
@@ -172,7 +202,9 @@ def test_slic_labels_leaves_no_prediction_pixels_at_zero():
 
 
 def _spec(algorithm="hgb", slic_size=0, **over):
-    spec = {"version": pm.PIXEL_VERSION, "algorithm": algorithm, "slic_size": slic_size,
+    spec = {"version": pm.PIXEL_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "algorithm": algorithm, "slic_size": slic_size,
             "n_features": pixel_features.N_FEATURES,
             "feature_names": list(pixel_features.FEATURE_NAMES)}
     spec.update(over)
@@ -202,6 +234,17 @@ def test_save_load_roundtrip_and_status(tmp_path, monkeypatch):
     with open(os.path.join(d, "spec.json")) as f:
         old = json.load(f)
     old["n_features"] = 99
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(old, f)
+    assert pm.load() is None
+    assert pm.status()["available"] is False
+    # a v1-bank spec (no features_version: the Gabor-theta bug era) must
+    # not load either, or a model trained on the wrong orientations would
+    # be applied to the new features silently
+    with open(os.path.join(d, "spec.json")) as f:
+        old = json.load(f)
+    old["n_features"] = pixel_features.N_FEATURES
+    old.pop("features_version", None)
     with open(os.path.join(d, "spec.json"), "w") as f:
         json.dump(old, f)
     assert pm.load() is None

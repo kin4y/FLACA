@@ -125,7 +125,7 @@ def main():
                     pc = pixel_model.slic_labels(sp_cache[s], pred_all, h, w, valid=va_m)
                 else:
                     pc = pred_all
-                tables[str(s)] = pixel_model.iou_per_class(pc, y)
+                tables[str(s)] = pixel_model.validation_iou(pc, y, va_m)
             results[f"{algo}/{name}"] = {
                 "fit_seconds": fit_s, "train_px": int(sel.size), "tables": tables}
             print(f"{algo} {name}: fit {fit_s} s; "
@@ -161,6 +161,7 @@ def main():
     joblib.dump(clf, models_dir / "model.joblib")
     spec = {
         "version": pixel_model.PIXEL_VERSION,
+        "features_version": pixel_features.FEATURES_VERSION,
         "algorithm": algo,
         "slic_size": size,
         "n_features": F,

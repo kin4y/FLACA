@@ -93,17 +93,47 @@ def test_lbp_bits_at_a_step_edge():
     assert gm[32, 31] > 5.0
 
 
-def test_chunked_mmap_matches_full():
+def test_chunked_mmap_matches_full_exactly():
+    # the chunk size does not divide the height (the last chunk is short);
+    # EVERY row must be bit-identical to the full-image computation,
+    # including the rows at the chunk boundaries (the filter halo must
+    # cover the measured filter reach) and the photo edge rows (the LBP
+    # wrap-around is part of the full-image semantics)
     rgb = synth.plaster_photo(260, 200)
     full = pf.compute_features(rgb)
     fd, path = tempfile.mkstemp(suffix=".mmap")
     os.close(fd)
     try:
-        pf.write_features_mmap(rgb, path, row_chunk=32)
-        mm = pf.read_features(path, (200, 260))
-        # rows far from the chunk borders are identical; the border rows
-        # (within HALO of a slice edge) may differ in the last bit
-        assert np.allclose(np.asarray(mm[24:-24]), full[24:-24], atol=0.05)
-        assert np.isfinite(np.asarray(mm)).all()
+        pf.write_features_mmap(rgb, path, row_chunk=37)
+        mm = np.asarray(pf.read_features(path, (200, 260)))
+        assert mm.shape == full.shape
+        assert np.array_equal(mm, full)
     finally:
         os.unlink(path)
+
+
+def test_gabor_kernels_use_radian_thetas():
+    # pin the OpenCV convention the Gabor bank relies on: getGaborKernel's
+    # theta is in radians, so the 90-degree kernel is exactly the
+    # 0-degree kernel rotated (the v1 bank passed degrees and got four
+    # wrong orientations)
+    import cv2
+    k0 = cv2.getGaborKernel((19, 19), 2.75, 0.0, 5.0, 0.5, 0.0)
+    k90 = cv2.getGaborKernel((19, 19), 2.75, np.deg2rad(90.0), 5.0, 0.5, 0.0)
+    assert np.abs(k90 - k0.T).max() < 1e-6
+
+
+def test_gabor_orientations_respond_to_their_edges():
+    # vertical stripes (the image varies along x) excite the 0-degree
+    # kernel; horizontal stripes (varying along y) the 90-degree one
+    n, lam = 128, 8
+    xx, yy = np.meshgrid(np.arange(n), np.arange(n))
+    base = 128.0 + 70.0 * np.cos(2.0 * np.pi * xx / lam)
+    vert = np.clip(base, 0, 255).astype(np.uint8)
+    horz = np.clip(128.0 + 70.0 * np.cos(2.0 * np.pi * yy / lam), 0, 255).astype(np.uint8)
+    fv = pf.compute_features(np.dstack([vert] * 3))
+    fh = pf.compute_features(np.dstack([horz] * 3))
+    i0, i90 = _idx("gab0_5"), _idx("gab90_5")
+    strip = (slice(16, -16), slice(16, -16))   # stay clear of the border
+    assert np.abs(fv[strip][..., i0]).mean() > 3.0 * np.abs(fv[strip][..., i90]).mean()
+    assert np.abs(fh[strip][..., i90]).mean() > 3.0 * np.abs(fh[strip][..., i0]).mean()

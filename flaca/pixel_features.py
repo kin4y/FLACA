@@ -40,18 +40,27 @@ FEATURE_NAMES = (
 )
 assert len(FEATURE_NAMES) == N_FEATURES
 
+# feature bank version: bumped when any feature's values change, so a saved
+# model trained on another bank is rejected at load time (flaca.pixel_model
+# compares it against spec.json). v2 (2026-12-12): Gabor thetas passed to
+# OpenCV in radians (v1 passed degrees), LBP bits keep the full-image
+# wrap-around at the photo edges, and HALO covers the measured filter reach.
+FEATURES_VERSION = 2
+
 # filter parameters, all in pixels of the working resolution
 GAUSS_SIGMAS = (2.0, 5.0)
 GABOR_LAMBDAS = (2.5, 5.0)
-GABOR_ANGLES = (0.0, 45.0, 90.0, 135.0)
+GABOR_ANGLES_DEG = (0.0, 45.0, 90.0, 135.0)   # OpenCV's theta is radians
 GABOR_GAMMA = 0.5
 LOCAL_STD_WIN = 7
 STRUCTURE_TENSOR_SIGMA = 3.0
 LBP_RADII = (1, 2)
-# every filter in features_slice reaches at most this many rows beyond
-# its own range (the sigma-5 Gaussian/LoG truncation dominates), so a
-# chunk computed with this halo is identical to the full-image result
-HALO = 18
+# every filter in features_slice reaches at most this many rows beyond its
+# own range, so a chunk computed with this halo is identical to the full
+# image result (measured on OpenCV 5.0: the sigma-5 Gaussian auto-ksize has
+# half-support 20, the Laplacian of it 21, the sigma-3 structure tensor 12;
+# the LBP bits are computed on the full grid, not the slice).
+HALO = 24
 
 
 def _validate(rgb):
@@ -98,8 +107,11 @@ def features_slice(lp, a, b, raw_l, row0, row1):
 
     lp, a, b, raw_l are the full-image grids of _prepare. Each filter is
     applied on a slice with a HALO of context rows on both sides, so the
-    returned rows are identical to the full-image computation for every
-    row at least HALO away from the slice border."""
+    returned rows are identical to the full-image computation on EVERY
+    row (HALO covers the measured reach of every filter). The LBP bits
+    are computed on the full grid, because np.roll's wrap-around at the
+    photo edges is part of the full-image semantics; a slice would wrap
+    inside the slice instead."""
     h, w = lp.shape
     a0 = max(0, row0 - HALO)
     b0 = min(h, row1 + HALO)
@@ -149,8 +161,10 @@ def features_slice(lp, a, b, raw_l, row0, row1):
     for lam in GABOR_LAMBDAS:
         sigma = 0.55 * lam
         ksize = 2 * int(np.ceil(3.0 * sigma)) + 1
-        for theta in GABOR_ANGLES:
-            k = cv2.getGaborKernel((ksize, ksize), sigma, theta, lam, GABOR_GAMMA, 0.0)
+        for theta in GABOR_ANGLES_DEG:
+            # cv2.getGaborKernel takes theta in RADIANS (verified: the
+            # deg2rad(90) kernel equals the 0-degree kernel transposed)
+            k = cv2.getGaborKernel((ksize, ksize), sigma, np.deg2rad(theta), lam, GABOR_GAMMA, 0.0)
             put(cv2.filter2D(L, -1, k))
 
     put(_local_std(L))
@@ -158,8 +172,9 @@ def features_slice(lp, a, b, raw_l, row0, row1):
     put(_local_std(B))
 
     for R in LBP_RADII:
-        for bit in _lbp_bits(L, R):
-            put(bit)
+        for bit in _lbp_bits(lp, R):
+            f[..., i] = bit[a0:b0]
+            i += 1
 
     return f[sl]
 

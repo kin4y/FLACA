@@ -45,10 +45,10 @@ def _save_photo(directory):
     return p
 
 
-def _run_report(photo, out, monkeypatch):
+def _run_report(photo, out, monkeypatch, extra=()):
     features.reset()
     old_argv = sys.argv
-    sys.argv = ["daily_report.py", "--image", photo, "--out", out]
+    sys.argv = ["daily_report.py", "--image", photo, "--out", out, *extra]
     try:
         daily.main()
     finally:
@@ -77,7 +77,9 @@ def _save_toy_model(models_dir, algorithm="hgb", slic_size=0):
     clf = pm.fit_model(algorithm, X, y)
     os.makedirs(models_dir, exist_ok=True)
     joblib.dump(clf, os.path.join(models_dir, "model.joblib"))
-    spec = {"version": pm.PIXEL_VERSION, "algorithm": algorithm, "slic_size": slic_size,
+    spec = {"version": pm.PIXEL_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "algorithm": algorithm, "slic_size": slic_size,
             "n_features": pixel_features.N_FEATURES,
             "feature_names": list(pixel_features.FEATURE_NAMES)}
     with open(os.path.join(models_dir, "spec.json"), "w") as f:
@@ -91,7 +93,7 @@ def test_learned_model_drives_03_and_the_condition_labels(tmp_path, monkeypatch)
     clf = _save_toy_model(models_dir)
     photo = _save_photo(tmp_path)
     out = str(tmp_path / "out")
-    metrics = _run_report(photo, out, monkeypatch)
+    metrics = _run_report(photo, out, monkeypatch, extra=("--learned-condition",))
 
     assert metrics["labels_model"].startswith("pixel-v1")
     assert metrics["condition"]["model"].startswith("pixel model hgb")
@@ -120,3 +122,16 @@ def test_learned_condition_labels_none_without_the_model(tmp_path, monkeypatch):
     monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path / "models"))
     rgb = synth.plaster_photo(w=120, h=90)
     assert daily.learned_condition_labels(rgb) is None
+
+
+def test_learned_path_is_off_by_default(tmp_path, monkeypatch):
+    # with the model files present but no --learned-condition flag, the
+    # report must stay on the engine (the learned model's scored run still
+    # misses the fragmentation <2.013 and run-time <600 s gates, review
+    # E-9-1 F2; the item's negative branch: disabled by default)
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path / "models"))
+    _save_toy_model(str(tmp_path / "models" / "pixel-v1"))
+    photo = _save_photo(tmp_path)
+    metrics = _run_report(photo, str(tmp_path / "out"), monkeypatch)
+    assert metrics["labels_model"] == "engine"
+    assert metrics["condition"]["model"] == "scene+texture v1"
