@@ -78,6 +78,28 @@ def test_iou_per_class_ignores_the_truths_zero_pixels():
     assert pm.iou_per_class(pred0, truth)[1] == 0.0
 
 
+def test_training_mask_excludes_the_unknown_class():
+    y = np.array([0, 1, 2, 0, 3, 4, 1, 0], np.int32)
+    m = pm.training_mask(y)
+    assert list(m) == [False, True, True, False, True, True, True, False]
+    # the contract's nonzero labels are exactly the trainable rows
+    assert np.array_equal(y[m], np.array([1, 2, 3, 4, 1]))
+
+
+def test_fit_on_the_training_mask_never_learns_or_predicts_zero():
+    X, y = _blobs(800, d=6)
+    y = y.astype(np.int32)
+    y[::7] = 0                                       # the contract's unknown/edge pixels
+    m = pm.training_mask(y)
+    clf = pm.fit_model("logreg", np.ascontiguousarray(X[m]), y[m])
+    assert 0 not in clf.classes_
+    assert set(clf.classes_) == {1, 2, 3, 4}
+    pred = clf.predict(np.ascontiguousarray(X))      # also on the 0-rows
+    assert (pred > 0).all()
+    # the fit on the mask still separates the blobs
+    assert (clf.predict(X[m]) == y[m]).mean() > 0.9
+
+
 def test_train_strips_split_on_x_not_on_rows():
     h, w = 8, 24
     left, right = pm.train_strips(h, w, mid_x=12)

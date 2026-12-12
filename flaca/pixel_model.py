@@ -197,6 +197,18 @@ def stratified_subsample(y, n, seed=SEED):
     return np.sort(np.concatenate(out))
 
 
+def training_mask(y):
+    """Row mask of the trainable pixels: the nonzero condition labels.
+
+    The contract's 0 (unknown, mask edges) is not a class the model may
+    learn (item E-9: train on the nonzero labels). Learning it makes
+    'ambiguous' a class of its own: on the benchmark the fitted model
+    then predicted 0 on 15 % of the frame, including the stucco-lost
+    strips the truth labels as not-mural (4), and every such 0 pixel
+    costs its truth class in the scorer's mIoU."""
+    return np.asarray(y) > 0
+
+
 def iou_per_class(pred, truth, classes=CONDITION_CLASSES):
     """Per-class IoU, evaluated only on the pixels where truth is nonzero
     (the scorer's contract: 0 = ignore). Returns {class: IoU} plus 'mIoU'."""

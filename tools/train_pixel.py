@@ -9,7 +9,9 @@
    and validate on the right (left_to_right), then the reverse
    (right_to_left). The strip column of a flat index is x = flat_index %
    width (the E-8 job's split bug, fixed); the train pixels come from
-   split.png (1 = train). For every SLIC setting (none, 8, 16, 32 px,
+   split.png (1 = train) and only the nonzero condition labels (the
+   contract's 0 = unknown/edge is not a class the model learns, item
+   E-9). For every SLIC setting (none, 8, 16, 32 px,
    majority vote) the per-class IoU is computed on the validating strip,
    the truth's 0 pixels ignored (the scorer's contract).
 3. The (algorithm, SLIC size) with the best mean mIoU over the two
@@ -108,6 +110,9 @@ def main():
             va_m = va_m.ravel()
             Xtr = np.ascontiguousarray(flat[tr_m])
             ytr = y[tr_m]
+            nz = pixel_model.training_mask(ytr)
+            Xtr = np.ascontiguousarray(Xtr[nz])
+            ytr = ytr[nz]
             sel = pixel_model.stratified_subsample(ytr, pixel_model.MAX_PX_PER_FIT)
             tf = time.perf_counter()
             clf = pixel_model.fit_model(algo, Xtr[sel], ytr[sel])
@@ -144,6 +149,9 @@ def main():
     both = (left | right).ravel()
     Xboth = np.ascontiguousarray(flat[both])
     yboth = y[both]
+    nz = pixel_model.training_mask(yboth)
+    Xboth = np.ascontiguousarray(Xboth[nz])
+    yboth = yboth[nz]
     sel = pixel_model.stratified_subsample(yboth, pixel_model.MAX_PX_PER_FIT)
     t0 = time.perf_counter()
     clf = pixel_model.fit_model(algo, Xboth[sel], yboth[sel])
@@ -161,7 +169,7 @@ def main():
         "max_px_per_fit": pixel_model.MAX_PX_PER_FIT,
         "seed": pixel_model.SEED,
         "train_px": int(sel.size),
-        "train_class_counts": {str(c): int((yboth == c).sum()) for c in range(5)},
+        "train_class_counts": {str(c): int((yboth == c).sum()) for c in pixel_model.CONDITION_CLASSES},
         "image": Path(args.image).name,
         "display": [int(h), int(w)],
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
