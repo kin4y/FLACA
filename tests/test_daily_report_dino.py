@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+import flaca.colour_context as cc
 import flaca.features as features
 import flaca.pixel_dino as pd
 import synth
@@ -143,6 +144,30 @@ def _save_toy_dino(models_dir, algorithm="logreg", slic_size=0):
             "classes": [1, 2, 3, 4],
             "dino": pd.dino_spec_block(np.zeros(384), np.eye(384)[:16],
                                        np.linspace(0.5, 0.01, 16), 1000)}
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(spec, f)
+    return clf
+
+
+def _save_toy_context(models_dir):
+    """A valid 49-feature context colour model (the loader accepts it):
+    the 43 pixel features + the six neighbourhood colour means (item E-18),
+    so it can be combined with the dino condition below."""
+    rng = np.random.default_rng(2)
+    X = rng.normal(0, 3.0, size=(4000, cc.N_FEATURES)).astype(np.float32)
+    y = (np.arange(4000) % 5).astype(np.int32) + 1          # palette ids 1..5
+    clf = pm.fit_model("logreg", X, y)
+    d = os.path.join(models_dir, cc.CONTEXT_MODEL_VERSION)
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(clf, os.path.join(d, "model.joblib"))
+    spec = {"version": cc.CONTEXT_MODEL_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "context_version": cc.CONTEXT_VERSION,
+            "context_sigmas": list(cc.SIGMAS),
+            "algorithm": "logreg", "slic_size": 0,
+            "n_features": cc.N_FEATURES,
+            "feature_names": list(cc.FEATURE_NAMES),
+            "classes": [1, 2, 3, 4, 5]}
     with open(os.path.join(d, "spec.json"), "w") as f:
         json.dump(spec, f)
     return clf
@@ -319,6 +344,73 @@ def test_dino_flag_applies_the_dino_condition_and_colour_contract(tmp_path, monk
     # the colour contract after the adopted (dino) condition: palette ids
     # only on the dino intact (1) pixels, and one id per intact pixel
     colour = np.array(Image.open(os.path.join(out, "labels", "colour.png")))
+    assert ((colour > 0) & (cond != 1)).sum() == 0
+    assert ((cond == 1) & (colour == 0)).sum() == 0
+    features.reset()
+
+
+# --------------------------------------------------------------------------------------
+# The E-19 combination: --dino-condition and --context-colour together.
+# The dino flag drives the condition layer, the context flag drives the colour
+# layer; the two must compose, the colour written only on the dino intact mask.
+# --------------------------------------------------------------------------------------
+
+@NEEDS_MODEL
+def test_dino_flag_with_context_colour_uses_both_layers(tmp_path, monkeypatch):
+    # both opt-ins at once on a photo that tiles (>= 518 px on both axes):
+    # --dino-condition drives 03 and labels/condition.png from the cleaned
+    # dino probabilities, and --context-colour drives labels/colour.png from
+    # the cleaned 49-feature context palette on the dino intact mask
+    # (item E-19). The context palette takes precedence over the default
+    # colour layer, and --context-colour must not touch the condition.
+    import shutil
+    models = str(tmp_path / "models")
+    os.makedirs(models, exist_ok=True)
+    shutil.copyfile(features.weights_path(),
+                    os.path.join(models, features.WEIGHTS_NAME))
+    monkeypatch.setenv("FLACA_MODELS_DIR", models)
+    _save_toy_colour_model(os.path.join(models, pm.COLOUR_VERSION))   # default colour
+    _save_toy_context(models)                                          # context colour
+    _save_toy_dino(models)                                             # dino condition
+    photo = _save_photo(tmp_path, w=518, h=560)
+    out = str(tmp_path / "out")
+    metrics = _run_report(photo, out, monkeypatch,
+                          extra=("--dino-condition", "--context-colour"))
+
+    # both layers named in the provenance: the dino condition, and the
+    # context palette (not the default 43-feature palette) for the colour
+    assert metrics["labels_model"].startswith("pixel-dino-v1")
+    assert "pixel-colour-context-v1" in metrics["labels_model"]
+    assert metrics["colour_model"]["n_features"] == cc.N_FEATURES
+    assert metrics["colour_model"]["context_version"] == cc.CONTEXT_VERSION
+    assert metrics["colour_model"]["cleanup_tau"] == topology.TAU_COLOUR
+    assert metrics["topology"]["tau_condition"] == topology.TAU_CONDITION
+
+    # the condition is byte-identical to the --dino-condition-only run:
+    # --context-colour must not touch the condition layer
+    _run_report(photo, str(tmp_path / "dino_only"), monkeypatch,
+                extra=("--dino-condition",))
+    assert open(os.path.join(out, "labels", "condition.png"), "rb").read() == \
+        open(os.path.join(str(tmp_path / "dino_only"), "labels", "condition.png"),
+             "rb").read()
+
+    # the colour is exactly the cleaned 49-feature context probabilities
+    # with colour 0 only off the dino intact mask (the E-13 contract)
+    rgb = np.asarray(Image.open(photo).convert("RGB"))
+    clf_x, _ = cc.context_load()
+    feats = _features_of_from_rgb(rgb)
+    with tempfile.TemporaryDirectory() as td:
+        cp = os.path.join(td, "c.mmap")
+        cc.write_context_mmap(rgb, cp)
+        ctx = cc.read_context(cp, rgb.shape[:2])
+        proba = cc.predict_proba_rows(clf_x, feats, ctx, clf_x.classes_)
+    want_full = topology.clean_layer(
+        proba, [int(c) for c in clf_x.classes_], topology.TAU_COLOUR,
+        unknown="argmax").astype(np.uint8)
+    cond = np.array(Image.open(os.path.join(out, "labels", "condition.png")))
+    want = np.where(cond == 1, want_full, 0).astype(np.uint8)
+    colour = np.array(Image.open(os.path.join(out, "labels", "colour.png")))
+    assert np.array_equal(colour, want)
     assert ((colour > 0) & (cond != 1)).sum() == 0
     assert ((cond == 1) & (colour == 0)).sum() == 0
     features.reset()

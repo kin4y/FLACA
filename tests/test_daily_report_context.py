@@ -26,6 +26,7 @@ import pytest
 from PIL import Image
 
 import flaca.colour_context as cc
+import flaca.pixel_dino as pd
 import synth
 from flaca import pixel_features, pixel_model as pm, topology
 
@@ -127,6 +128,31 @@ def _save_toy_context(models_dir):
             "n_features": cc.N_FEATURES,
             "feature_names": list(cc.FEATURE_NAMES),
             "classes": [1, 2, 3, 4, 5]}
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(spec, f)
+    return clf
+
+
+def _save_toy_dino(models_dir):
+    """A loadable 59-feature dino condition model (item E-17): the loader
+    accepts it, but its PCA is synthetic. It is used to prove the dino flag
+    falls back cleanly when the photo is shorter than one 518 px tile -
+    loading the model needs no torch, only the report's channel step does."""
+    rng = np.random.default_rng(2)
+    X = rng.normal(0, 3.0, size=(4000, pd.N_FEATURES)).astype(np.float32)
+    y = (np.arange(4000) % 4).astype(np.int32) + 1          # condition 1,2,3,4
+    clf = pm.fit_model("logreg", X, y)
+    d = os.path.join(models_dir, pd.DINO_VERSION)
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(clf, os.path.join(d, "model.joblib"))
+    spec = {"version": pd.DINO_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "algorithm": "logreg", "slic_size": 0,
+            "n_features": pd.N_FEATURES,
+            "feature_names": list(pd.FEATURE_NAMES),
+            "classes": [1, 2, 3, 4],
+            "dino": pd.dino_spec_block(np.zeros(384), np.eye(384)[:16],
+                                       np.linspace(0.5, 0.01, 16), 1000)}
     with open(os.path.join(d, "spec.json"), "w") as f:
         json.dump(spec, f)
     return clf
@@ -241,3 +267,42 @@ def test_context_flag_applies_the_context_colour(tmp_path, monkeypatch):
     assert np.array_equal(colour, want)
     assert ((colour > 0) & (cond != 1)).sum() == 0
     assert ((cond == 1) & (colour == 0)).sum() == 0
+
+
+# --------------------------------------------------------------------------------------
+# The E-19 combination: --dino-condition and --context-colour together.
+# Here the photo is shorter than one 518 px tile, so the dino condition cannot
+# compute its channels and falls back to the default cleaned condition: the
+# composition must be byte-identical to --context-colour alone.
+# --------------------------------------------------------------------------------------
+
+def test_context_flag_with_dino_condition_falls_back_cleanly(tmp_path, monkeypatch):
+    # --dino-condition and --context-colour at once, with a LOADABLE dino
+    # model but a photo shorter than one 518 px tile (the channel step needs
+    # torch and cannot run here): the dino condition falls back to the
+    # default cleaned pixel-v1 condition, and the context colour still
+    # applies on that intact mask. The result must be byte-identical to the
+    # --context-colour-alone run, with the condition layer untouched
+    # (item E-19's combined-flag contract).
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path / "models"))
+    _save_toy_model(str(tmp_path / "models" / "pixel-v1"))
+    _save_toy_context(str(tmp_path / "models"))
+    _save_toy_dino(str(tmp_path / "models"))           # present, but the photo is small
+    assert pd.dino_load() is not None
+    photo = _save_photo(tmp_path)                     # 240x180, shorter than one tile
+
+    metrics_ctx = _run_report(photo, str(tmp_path / "ctx"), monkeypatch,
+                              extra=("--context-colour",))
+    metrics_both = _run_report(photo, str(tmp_path / "both"), monkeypatch,
+                               extra=("--dino-condition", "--context-colour"))
+
+    # the dino flag is a clean no-op fallback: no dino in the provenance,
+    # the default condition is still what ran
+    assert "dino" not in metrics_both["labels_model"]
+    assert metrics_both["labels_model"].startswith("pixel-v1")
+    # the context colour still applies, and the whole result equals the
+    # --context-colour-alone run (byte-identical condition AND colour)
+    assert "pixel-colour-context-v1" in metrics_both["labels_model"]
+    assert metrics_both["colour_model"]["n_features"] == cc.N_FEATURES
+    assert metrics_both["labels_model"] == metrics_ctx["labels_model"]
+    assert _label_bytes(str(tmp_path / "ctx")) == _label_bytes(str(tmp_path / "both"))
