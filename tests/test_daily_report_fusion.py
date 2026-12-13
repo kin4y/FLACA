@@ -218,12 +218,18 @@ def test_fusion_flag_without_the_model_keeps_the_default(tmp_path, monkeypatch):
     # pixel-v1 + colour present (the learned default), no fusion model:
     # --fusion-condition falls back to the default and the contract
     # labels are byte-identical to the unflagged report
-    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path / "models"))
-    _save_toy_model(str(tmp_path / "models" / pm.PIXEL_VERSION))
-    _save_toy_colour_model(str(tmp_path / "models" / pm.COLOUR_VERSION))
+    models = str(tmp_path / "models")
+    monkeypatch.setenv("FLACA_MODELS_DIR", models)
+    _save_toy_model(models)
+    _save_toy_colour_model(models)
     photo = _save_photo(tmp_path)
 
     metrics_a = _run_report(photo, str(tmp_path / "a"), monkeypatch)
+    # the unflagged report really uses the learned defaults (review
+    # E-20-1 F4: the old doubled model dir made BOTH runs fall back to
+    # the scene engine, so the byte-identity compared engine to engine)
+    assert "pixel-v1 (" in metrics_a["labels_model"]
+    assert "pixel-colour-v1 (" in metrics_a["labels_model"]
     metrics_b = _run_report(photo, str(tmp_path / "b"), monkeypatch,
                             extra=("--fusion-condition",))
     assert metrics_b["labels_model"] == metrics_a["labels_model"]
