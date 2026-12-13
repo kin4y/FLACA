@@ -25,14 +25,14 @@ evaluation.
 
 The saved model (FLACA_MODELS_DIR/condition-fusion-v1) is the meta
 classifier plus a spec.json that pins the sha256 of the two base
-models' model.joblib files. The guarded loader (the flaca.pixel_dino
-pattern) refuses to run the fusion unless the on-disk base models are
-byte-identical to the pinned ones - so the report can never fuse
-something else silently. The model file itself is checked against the
-frozen meta recipe as well: a re-saved classifier trained with other
-hyperparameters does not load. A stale, incomplete or corrupt spec or
-model counts as absent, and the daily report falls back to the default
-condition layer instead of crashing.
+models' model.joblib AND spec.json files. The guarded loader (the
+flaca.pixel_dino pattern) refuses to run the fusion unless the on-disk
+base models are byte-identical to the pinned ones - so the report can
+never fuse something else silently. The model file itself is checked
+against the frozen meta recipe as well: a re-saved classifier trained
+with other hyperparameters does not load. A stale, incomplete or
+corrupt spec or model counts as absent, and the daily report falls
+back to the default condition layer instead of crashing.
 """
 import hashlib
 import json
@@ -100,6 +100,18 @@ def base_model_sha256(name):
     so the loader can refuse a base model that is no longer the one the
     fusion was built from."""
     p = os.path.join(models_base(), name, "model.joblib")
+    if not os.path.exists(p):
+        return None
+    return sha256_file(p)
+
+
+def base_spec_sha256(name):
+    """The sha256 of FLACA_MODELS_DIR/<name>/spec.json, or None when the
+    file is absent: the digest the trainer pins next to the model
+    digest. The DINO base's PCA mean/components live in its spec, not
+    in model.joblib (review E-20-1 F2), so a spec change alone changes
+    four of the eight fusion channels and must be refused too."""
+    p = os.path.join(models_base(), name, "spec.json")
     if not os.path.exists(p):
         return None
     return sha256_file(p)
@@ -225,8 +237,10 @@ def _meta_model_ok(clf):
 
 def _bases_block_ok(spec):
     """The 'bases' block: one entry per pinned base model, each carrying
-    the sha256 of that model's model.joblib as written when the fusion
-    was trained (a 64-hex string)."""
+    the sha256 of that model's model.joblib AND of its spec.json as
+    written when the fusion was trained (64-hex strings). Both files
+    determine the eight probability channels: the DINO base's PCA lives
+    in its spec (review E-20-1 F2)."""
     b = spec.get("bases")
     if not isinstance(b, dict) or set(b) != {name for name, _ in BASES}:
         return False
@@ -234,13 +248,14 @@ def _bases_block_ok(spec):
         e = b[name]
         if not isinstance(e, dict):
             return False
-        s = e.get("model_sha256")
-        if not isinstance(s, str) or len(s) != 64:
-            return False
-        try:
-            int(s, 16)
-        except ValueError:
-            return False
+        for key in ("model_sha256", "spec_sha256"):
+            s = e.get(key)
+            if not isinstance(s, str) or len(s) != 64:
+                return False
+            try:
+                int(s, 16)
+            except ValueError:
+                return False
     return True
 
 
@@ -256,23 +271,29 @@ def _spec_ok(spec):
 
 def _base_models_ok(spec):
     """The guard the item asks for: the on-disk base models must be
-    BYTE-IDENTICAL to the ones the fusion was built from. A retrained or
-    swapped base model changes the eight probability channels the meta
-    expects, so the fusion is refused and the report falls back."""
+    BYTE-IDENTICAL to the ones the fusion was built from - both files
+    that determine the eight probability channels: the classifier
+    (model.joblib) and the spec (for the DINO base, the PCA
+    mean/components, review E-20-1 F2). A retrained or swapped base
+    makes the fusion refused and the report falls back."""
     for name, _ in BASES:
-        want = spec["bases"][name]["model_sha256"]
-        p = os.path.join(models_base(), name, "model.joblib")
-        if not os.path.exists(p) or sha256_file(p) != want.lower():
-            return False
+        entry = spec["bases"][name]
+        for key, fname in (("model_sha256", "model.joblib"),
+                           ("spec_sha256", "spec.json")):
+            want = entry[key]
+            p = os.path.join(models_base(), name, fname)
+            if not os.path.exists(p) or sha256_file(p) != want.lower():
+                return False
     return True
 
 
 def spec_block(bases, oof, nested_cross_strip, train_px, train_class_counts,
                image, display):
     """The full spec.json of one fitted fusion model (the trainer's
-    side): the frozen meta recipe, the pinned base digests, the out-of-
-    fold provenance and the nested cross-strip validation table - the
-    only numbers the trainer may compute, all on train strips."""
+    side): the frozen meta recipe, the pinned base digests (each base's
+    model.joblib AND spec.json), the out-of-fold provenance and the
+    nested cross-strip validation table - the only numbers the trainer
+    may compute, all on train strips."""
     return {
         "version": FUSION_VERSION,
         "features_version": pixel_features.FEATURES_VERSION,
@@ -295,8 +316,9 @@ def status():
     """Cheap availability check (no model loading, no torch import).
 
     Available means the spec is a compatible object AND model.joblib
-    exists AND the pinned base models are byte-identical on disk
-    (loadability of the meta is checked by fusion_load)."""
+    exists AND the pinned base model files (model.joblib and spec.json)
+    are byte-identical on disk (loadability and the frozen meta recipe
+    of the meta are checked by fusion_load)."""
     info = {"available": False, "reason": None, "dir": fusion_model_dir(),
             "version": FUSION_VERSION, "n_channels": N_CHANNELS}
     if not os.path.exists(_spec_path()):
@@ -313,8 +335,8 @@ def status():
         info["reason"] = "spec is stale or incomplete (version/meta/bases)"
         return info
     if not _base_models_ok(spec):
-        info["reason"] = ("a pinned base model is absent or no longer "
-                          "byte-identical (pixel-v1 / pixel-dino-v1)")
+        info["reason"] = ("a pinned base model or spec is absent or no "
+                          "longer byte-identical (pixel-v1 / pixel-dino-v1)")
         return info
     info["available"] = True
     return info

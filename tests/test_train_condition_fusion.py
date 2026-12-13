@@ -284,6 +284,8 @@ def test_trainer_end_to_end_on_a_synthetic_photo(tmp_path, monkeypatch, capsys):
     for name, _ in cf.BASES:
         p = os.path.join(models, name, "model.joblib")
         assert spec["bases"][name]["model_sha256"] == cf.sha256_file(p)
+        sp = os.path.join(models, name, "spec.json")
+        assert spec["bases"][name]["spec_sha256"] == cf.sha256_file(sp)
     assert spec["train_px"] == int((cond > 0).sum())
 
     # the run archive: both OOF folds and the nested proxy, held-out-only

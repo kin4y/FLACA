@@ -19,11 +19,14 @@ from flaca import pixel_model as pm
 META_CLASSES = cf.META_CLASSES
 
 
-def _toy_base_file(directory, name, payload=b"toy-base-model-bytes"):
+def _toy_base_file(directory, name, payload=b"toy-base-model-bytes",
+                   spec_payload=b'{"version": "toy"}'):
     d = os.path.join(directory, name)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "model.joblib"), "wb") as f:
         f.write(payload)
+    with open(os.path.join(d, "spec.json"), "wb") as f:
+        f.write(spec_payload)
     return os.path.join(d, "model.joblib")
 
 
@@ -47,7 +50,8 @@ def _save_fusion(models_dir, meta=None, bases=None, spec=None):
     if bases is None:
         bases = {}
         for name, _ in cf.BASES:
-            bases[name] = {"model_sha256": cf.base_model_sha256(name)}
+            bases[name] = {"model_sha256": cf.base_model_sha256(name),
+                           "spec_sha256": cf.base_spec_sha256(name)}
     d = os.path.join(models_dir, cf.FUSION_VERSION)
     os.makedirs(d, exist_ok=True)
     joblib.dump(meta, os.path.join(d, "model.joblib"))
@@ -252,6 +256,27 @@ def test_loader_rejects_a_changed_base_model(tmp_path, monkeypatch):
         assert cf.fusion_load() is not None, name
 
 
+def test_loader_rejects_a_changed_base_spec(tmp_path, monkeypatch):
+    # review E-20-1 F2: the DINO base's PCA mean/components live in its
+    # spec.json, not in model.joblib - a changed spec (model file
+    # untouched) must be refused, or the fusion would run on channels
+    # different from those it was trained on
+    models = _setup_models(tmp_path)
+    monkeypatch.setenv("FLACA_MODELS_DIR", models)
+    _save_fusion(models)
+    assert cf.fusion_load() is not None
+    for name, _ in cf.BASES:
+        p = os.path.join(models, name, "spec.json")
+        with open(p, "ab") as f:      # one extra byte: a changed PCA block
+            f.write(b"x")
+        assert cf.fusion_load() is None, name
+        assert cf.status()["reason"].startswith("a pinned base"), name
+        # restore the original file
+        with open(p, "wb") as f:
+            f.write(b'{"version": "toy"}')
+        assert cf.fusion_load() is not None, name
+
+
 def test_loader_rejects_a_missing_base_model(tmp_path, monkeypatch):
     models = _setup_models(tmp_path)
     monkeypatch.setenv("FLACA_MODELS_DIR", models)
@@ -268,6 +293,14 @@ def test_loader_rejects_a_base_digest_block_of_wrong_shape(tmp_path, monkeypatch
     spec = _save_fusion(models)
     s = json.loads(json.dumps(spec))
     s["bases"][cf.BASES[0][0]]["model_sha256"] = "zz"      # not 64-hex
+    _save_fusion(models, spec=s)
+    assert cf.fusion_load() is None
+    s = json.loads(json.dumps(spec))
+    s["bases"][cf.BASES[0][0]]["spec_sha256"] = "zz"       # not 64-hex
+    _save_fusion(models, spec=s)
+    assert cf.fusion_load() is None
+    s = json.loads(json.dumps(spec))
+    del s["bases"][cf.BASES[0][0]]["spec_sha256"]          # missing pin
     _save_fusion(models, spec=s)
     assert cf.fusion_load() is None
     s = json.loads(json.dumps(spec))

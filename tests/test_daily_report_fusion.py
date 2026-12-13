@@ -165,7 +165,9 @@ def _save_toy_fusion(models_dir, spec=None):
     X = rng.normal(size=(2000, cf.N_CHANNELS)).astype(np.float32)
     y = (np.arange(2000) % 4).astype(np.int32) + 1
     meta = cf.fit_meta(X, y)
-    bases = {name: {"model_sha256": cf.base_model_sha256(name)} for name, _ in cf.BASES}
+    bases = {name: {"model_sha256": cf.base_model_sha256(name),
+                    "spec_sha256": cf.base_spec_sha256(name)}
+             for name, _ in cf.BASES}
     d = os.path.join(models_dir, cf.FUSION_VERSION)
     os.makedirs(d, exist_ok=True)
     joblib.dump(meta, os.path.join(d, "model.joblib"))

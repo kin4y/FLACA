@@ -24,10 +24,11 @@ stacked-generalization):
      OTHER strip's OOF rows, both directions.
   3. Save FLACA_MODELS_DIR/condition-fusion-v1/ (or --models): the meta
      classifier plus a spec.json pinning the sha256 of the existing
-     all-TRAIN base models' model.joblib files (pixel-v1,
-     pixel-dino-v1) - at inference the report combines exactly those
-     base models, cleaned with the unchanged tau-2 cleanup and painted
-     with the unchanged pixel-colour-v1 palette.
+     all-TRAIN base models' model.joblib AND spec.json files
+     (pixel-v1, pixel-dino-v1) - the DINO base's PCA lives in its spec,
+     so both files are pinned - at inference the report combines
+     exactly those base models, cleaned with the unchanged tau-2
+     cleanup and painted with the unchanged pixel-colour-v1 palette.
 
 The base models are NOT retrained here: the OOF fits are fold-specific
 copies of the frozen recipe, and the deployed bases stay the existing
@@ -285,12 +286,17 @@ def main():
     class_counts = {int(c): int((y_union[nz_u] == c).sum()) for c in cf.META_CLASSES}
     bases = {}
     for name, _ in cf.BASES:
-        s = cf.base_model_sha256(name)
-        if s is None:
+        model_sha = cf.base_model_sha256(name)
+        spec_sha = cf.base_spec_sha256(name)
+        if model_sha is None:
             raise SystemExit(f"base model {name}/model.joblib is absent under "
                              "FLACA_MODELS_DIR - the fusion pins the existing "
                              "all-TRAIN bases and cannot be trained without them")
-        bases[name] = {"model_sha256": s}
+        if spec_sha is None:
+            raise SystemExit(f"base model {name}/spec.json is absent under "
+                             "FLACA_MODELS_DIR - the fusion pins the base spec "
+                             "(the DINO base's PCA) as well as its model file")
+        bases[name] = {"model_sha256": model_sha, "spec_sha256": spec_sha}
     default_dir = cf.fusion_model_dir()
     models_dir = Path(args.models) if args.models else Path(default_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -365,7 +371,7 @@ def main():
         "n_channels": cf.N_CHANNELS,
         "channel_names": list(cf.CHANNEL_NAMES),
         "meta": cf.meta_spec_block(),
-        "bases": {n: {"model_sha256": b["model_sha256"]} for n, b in bases.items()},
+        "bases": {n: dict(b) for n, b in bases.items()},
         "train": {"left_px": int(left.sum()), "right_px": int(right.sum()),
                   "oof_rows": int(nz_u.sum()),
                   "class_counts": {str(c): int(v) for c, v in class_counts.items()},
