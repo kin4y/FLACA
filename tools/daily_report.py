@@ -52,7 +52,8 @@ import cv2  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import condition, painted_shapes, pixel_features, pixel_model, scene, topology  # noqa: E402
+from flaca import (condition, painted_shapes, pixel_features, pixel_model,  # noqa: E402
+                   scene, topology, tomato_colour)
 from flaca.io import load_picture, resize_rgb  # noqa: E402
 
 DISPLAY_PX = 1600
@@ -260,6 +261,13 @@ def main():
                          "scene-aware colour classes for 02 and "
                          "labels/colour.png even when the learned "
                          "pixel-colour-v1 model files are present")
+    ap.add_argument("--tomato-colour", action="store_true",
+                    help="opt-in (item E-16): the ToMATo-discovered "
+                         "palette (FLACA_MODELS_DIR/ "
+                         "tomato-colour-v1) on the adopted "
+                         "condition's intact paint; without the "
+                         "model files this falls back to the "
+                         "default colour layer")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -400,7 +408,49 @@ def main():
         if cond_lab is None:
             cond_lab = adopted
         colour_model_str = None
-        if cond_proba is not None and colour_cmf is not None:
+        tomato_palette = None
+        tomato_loaded = None
+        if args.tomato_colour:
+            # the ToMATo-discovered palette (item E-16): nearest
+            # surviving mode in the frozen scaled CIELab space, the
+            # one-hot mode scores cleaned at the unchanged tau 2, and
+            # colour 0 only off the final intact mask. The condition
+            # layer is untouched, so labels/condition.png is
+            # byte-identical to the no-flags default.
+            tomato_loaded = tomato_colour.tomato_load()
+            if tomato_loaded is None:
+                print(f"tomato-colour: FLACA_MODELS_DIR/{tomato_colour.TOMATO_VERSION} "
+                      "is absent or stale - using the default colour layer",
+                      file=sys.stderr)
+        if tomato_loaded is not None:
+            model_t, tspec = tomato_loaded
+            k = int(tspec["n_modes"])
+            lp, a, b = tomato_colour.shadow_cielab_grids(rgb)
+            assign = tomato_colour.assign_nearest_full(lp, a, b, model_t)
+            one = tomato_colour.mode_one_hot(assign, k)
+            tomato_full = topology.clean_layer(one, list(range(1, k + 1)),
+                                               topology.TAU_COLOUR,
+                                               unknown="argmax").astype(np.uint8)
+            colour_lab = np.where(cond_lab == 1, tomato_full, 0).astype(np.uint8)
+            tomato_palette = []
+            for i in range(k):
+                rgb_c = tomato_colour.cielab_to_rgb(tspec["modes_lab"][i])
+                tomato_palette.append((i + 1, f"mode {i + 1}", rgb_c))
+            colour_model_str = (f"tomato-colour-v1 ({k} modes, merge threshold "
+                                f"{float(tspec['merge_threshold']):.3f}) + cleanup tau "
+                                f"{topology.TAU_COLOUR:g}")
+            metrics["colour_model"] = {
+                "method": "tomato", "n_modes": k,
+                "merge_threshold": float(tspec["merge_threshold"]),
+                "cleanup_tau": topology.TAU_COLOUR,
+                "modes": [{"id": cid, "name": name,
+                           "hex": "#%02x%02x%02x" % rgb_c}
+                          for cid, name, rgb_c in tomato_palette],
+            }
+            if topo_components is not None:
+                topo_components["colour"] = [topology.per_class_components(assign),
+                                             topology.per_class_components(tomato_full)]
+        elif cond_proba is not None and colour_cmf is not None:
             # both models present: item E-13's contract. The colour
             # layer cleans its UNZEROED full-frame probabilities, so a
             # filled condition hole (a newly intact pixel) carries the
@@ -458,7 +508,28 @@ def main():
         # else the scene-aware classes, each shown in its mean photo
         # colour, percentages of the painted wall
         t0 = time.perf_counter()
-        if colour_model_str:
+        if colour_model_str and tomato_palette is not None:
+            # the discovered palette: each mode shown in its own
+            # CIELab colour (item E-16)
+            total = dh * dw
+            cmap = np.full((dh, dw, 3), pixel_model.COLOUR_NOT_PAINT_RGB, np.uint8)
+            for cid, name, rgb_c in tomato_palette:
+                cmap[colour_lab == cid] = rgb_c
+            legend = [(f"{name} {100.0 * float((colour_lab == cid).sum()) / total:.1f} %",
+                       rgb_c) for cid, name, rgb_c in tomato_palette]
+            legend.append((f"not paint {100.0 * float((colour_lab == 0).sum()) / total:.1f} %",
+                           pixel_model.COLOUR_NOT_PAINT_RGB))
+            save_map(out / "02_colors.png", cmap, legend,
+                     "Colour palette (ToMATo density modes on intact paint): % of the frame")
+            metrics["colors_learned"] = [
+                {"id": 0, "name": "not paint",
+                 "hex": "#%02x%02x%02x" % pixel_model.COLOUR_NOT_PAINT_RGB,
+                 "percent": round(100.0 * float((colour_lab == 0).sum()) / total, 2)}] + [
+                {"id": cid, "name": name,
+                 "hex": "#%02x%02x%02x" % rgb_c,
+                 "percent": round(100.0 * float((colour_lab == cid).sum()) / total, 2)}
+                for cid, name, rgb_c in tomato_palette]
+        elif colour_model_str:
             total = dh * dw
             cmap = np.full((dh, dw, 3), pixel_model.COLOUR_NOT_PAINT_RGB, np.uint8)
             for c in pixel_model.COLOUR_CLASSES:
@@ -542,7 +613,28 @@ def main():
         cond_sentence = ("The condition map (flaca.condition) assigns every paint-region pixel to "
                          "intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
                          "shadow-corrected colour plus local texture; the stucco-lost zones count as loss.")
-    if "colour_model" in metrics:
+    if "colour_model" in metrics and metrics["colour_model"].get("method") == "tomato":
+        cm = metrics["colour_model"]
+        colour_sentence = (f"Color classes are the palette DISCOVERED by ToMATo "
+                           f"(flaca.tomato_colour, item E-16): {cm['n_modes']} density "
+                           f"modes of the intact paint's shadow-corrected CIELab in the "
+                           f"two train strips, fitted with the frozen logDTM/kNN "
+                           f"settings (k=10, k_DTM=10, dim 3, q 3; seed 42, at most "
+                           f"50,000 pixels). The number of colours is the merge "
+                           f"threshold {cm['merge_threshold']:.3f} - the midpoint of "
+                           f"the largest gap in the fitted diagram's finite "
+                           f"prominences - not a chosen k and never a holdout result. "
+                           f"Every pixel of the frame is assigned to the nearest "
+                           f"surviving mode in the same scaled space, and the "
+                           f"unchanged persistence cleanup (tau "
+                           f"{cm['cleanup_tau']:g}) prunes the one-hot mode scores; "
+                           f"not paint (0) is applied only where the adopted "
+                           f"condition map is not intact. 02_colors.png and labels/"
+                           f"colour.png use this one consistent palette; the "
+                           f"percentages are of the frame. The scene step "
+                           f"(flaca.scene, {res.model}) still provides the wall mask "
+                           f"and the painted shapes.")
+    elif "colour_model" in metrics:
         cm = metrics["colour_model"]
         cleaned = (f" Its full-frame probabilities are cleaned with the frozen persistence scale "
                    f"(tau {cm['cleanup_tau']:g}), and not paint (0) is applied only where the "
