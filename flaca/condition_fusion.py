@@ -1,0 +1,312 @@
+"""Leak-free stacked-generalization fusion of the two condition models (item E-20).
+
+Pixel-v1 (the 43-feature HGB, item E-9) is better at stain/deposit
+(0.523 holdout IoU); pixel-dino-v1 (the 59-feature HGB with 16 streamed
+tiled-DINOv2 PCA channels, item E-17) is better at intact, loss and
+not-mural, and much less fragmented (0.807 / 1.116 holdout, stain 0.473).
+This module tests whether their learned four-class probabilities are
+complementary, the way scikit-learn's stacked-generalization recipe
+recommends (https://scikit-learn.org/stable/modules/ensemble.html#
+stacked-generalization): the meta-classifier is trained on OUT-OF-FOLD
+probabilities only - every train row's meta-features come from a base
+model that did not fit that row (each train strip gets the opposite
+strip's frozen-recipe HGB, with that fold's own train-only DINO PCA;
+tools/train_condition_fusion.py). The deployment base models are then
+the EXISTING all-TRAIN models, exactly as sklearn's recipe refits the
+base estimators on the full training set.
+
+The meta-classifier is ONE fixed class-balanced multinomial logistic
+regression (C=1, seed 42, max_iter 2000) on the eight probability
+channels [pixel-v1 p1..p4, pixel-dino-v1 p1..p4]. Nothing is tuned on
+holdout scores: the only validation is the nested cross-strip proxy the
+trainer records (a meta fit on one train strip's OOF rows, scored on the
+other strip's OOF rows), and the hidden holdout is the decisive outer
+evaluation.
+
+The saved model (FLACA_MODELS_DIR/condition-fusion-v1) is the meta
+classifier plus a spec.json that pins the sha256 of the two base
+models' model.joblib files. The guarded loader (the flaca.pixel_dino
+pattern) refuses to run the fusion unless the on-disk base models are
+byte-identical to the pinned ones - so the report can never fuse
+something else silently. A stale, incomplete or corrupt spec or model
+counts as absent, and the daily report falls back to the default
+condition layer instead of crashing.
+"""
+import hashlib
+import json
+import os
+import time
+
+import numpy as np
+
+from . import pixel_features
+from .pixel_model import SEED
+
+FUSION_VERSION = "condition-fusion-v1"
+META_CLASSES = (1, 2, 3, 4)          # the condition contract classes, in order
+N_CHANNELS = 8                       # two base models x four class probabilities
+# (base model dir, its probability channels): the fixed channel order of
+# the meta-features, [pixel-v1 p1..p4, pixel-dino-v1 p1..p4]
+BASES = (("pixel-v1", 4), ("pixel-dino-v1", 4))
+assert sum(n for _, n in BASES) == N_CHANNELS
+
+# The meta-classifier recipe (item E-20): one fixed class-balanced
+# multinomial logistic regression. No tuning, ever: C, the class weight,
+# the seed and the iteration cap are frozen here and stamped into the
+# spec, which the loader refuses on a mismatch.
+META_ALGORITHM = "logreg"
+META_C = 1.0
+META_CLASS_WEIGHT = "balanced"
+META_MAX_ITER = 2000
+
+CHANNEL_NAMES = (tuple(f"pixel-v1 p{c}" for c in META_CLASSES)
+                 + tuple(f"pixel-dino-v1 p{c}" for c in META_CLASSES))
+assert len(CHANNEL_NAMES) == N_CHANNELS
+
+
+def models_base():
+    """$FLACA_MODELS_DIR, else <repo>/models (read at call time, as in
+    flaca.pixel_model / flaca.pixel_dino, so tests and the lab can point
+    it anywhere)."""
+    return os.environ.get("FLACA_MODELS_DIR") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+
+
+def fusion_model_dir():
+    """Where the fusion model lives: $FLACA_MODELS_DIR/condition-fusion-v1
+    (or the repo's models/ dir)."""
+    return os.path.join(models_base(), FUSION_VERSION)
+
+
+def sha256_file(path, chunk=1 << 20):
+    """The sha256 hex digest of one file, in 1 MiB reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def base_model_sha256(name):
+    """The sha256 of FLACA_MODELS_DIR/<name>/model.joblib, or None when
+    the file is absent: the digest the trainer pins in the fusion spec,
+    so the loader can refuse a base model that is no longer the one the
+    fusion was built from."""
+    p = os.path.join(models_base(), name, "model.joblib")
+    if not os.path.exists(p):
+        return None
+    return sha256_file(p)
+
+
+# --------------------------------------------------------------------------------------
+# The meta-classifier (the fixed recipe) and row-chunked prediction
+# --------------------------------------------------------------------------------------
+
+def fit_meta(X, y):
+    """Fit the fixed class-balanced multinomial logistic meta-classifier
+    (seed 42, C=1, max_iter 2000) on the out-of-fold probability rows.
+
+    X: (n, 8) float, the two base models' four-class probabilities in
+    BASES order; y: (n,) the condition labels (1-4). The lbfgs solver is
+    multinomial for more than two classes, so the eight channels feed
+    one regularized multinomial model - no one-vs-rest combination."""
+    from sklearn.linear_model import LogisticRegression
+    clf = LogisticRegression(max_iter=META_MAX_ITER, C=META_C,
+                             class_weight=META_CLASS_WEIGHT, random_state=SEED)
+    return clf.fit(np.asarray(X, np.float64), np.asarray(y).ravel())
+
+
+def predict_proba_rows(meta, p1, p2, row_chunk=128):
+    """The meta model's four-class probabilities of the whole frame, in
+    row chunks, from the two base models' (h, w, 4) probability grids.
+
+    Returns an (h, w, 4) float32 grid, column i the probability of
+    META_CLASSES[i]; the persistence cleanup (flaca.topology) needs the
+    probabilities, not the argmax, as in the other condition layers.
+    Raises ValueError when the two grids have a different shape."""
+    p1 = np.asarray(p1, np.float32)
+    p2 = np.asarray(p2, np.float32)
+    if p1.shape != p2.shape or p1.ndim != 3 or p1.shape[-1] != 4:
+        raise ValueError("p1 and p2 must be (h, w, 4) grids of the same shape")
+    h, w = p1.shape[:2]
+    out = np.zeros((h, w, len(META_CLASSES)), np.float32)
+    for r0 in range(0, h, row_chunk):
+        r1 = min(h, r0 + row_chunk)
+        X = np.ascontiguousarray(np.concatenate(
+            (np.ascontiguousarray(p1[r0:r1]), np.ascontiguousarray(p2[r0:r1])), axis=-1))
+        p = meta.predict_proba(X.reshape(-1, N_CHANNELS))
+        out[r0:r1] = p.reshape(r1 - r0, w, -1)
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# The saved model: guarded loader, the flaca.pixel_dino pattern
+# --------------------------------------------------------------------------------------
+
+def _spec_path():
+    return os.path.join(fusion_model_dir(), "spec.json")
+
+
+def _model_path():
+    return os.path.join(fusion_model_dir(), "model.joblib")
+
+
+def _read_spec(path):
+    """spec.json as a dict, or None when the file is missing, is not
+    JSON, or is valid JSON that is not an object (null, an array, a
+    scalar): a half-written or otherwise unusable spec counts as absent
+    (review E-11-1 F1's rule), so the report falls back instead of
+    raising on spec.get."""
+    try:
+        with open(path) as f:
+            spec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return spec if isinstance(spec, dict) else None
+
+
+def _load_model_file(path):
+    """model.joblib as a classifier, or None when the file is corrupt or
+    unreadable: a torn-off archive counts as absent, so 'available'
+    really means 'loadable' (review E-11-1 F2's rule)."""
+    try:
+        import joblib
+        return joblib.load(path)
+    except Exception:
+        return None
+
+
+def meta_spec_block():
+    """The spec.json 'meta' block: the frozen meta-classifier recipe.
+    The loader refuses a fusion model trained with any other recipe, so
+    a re-tuned meta (a different C, class weight or seed) cannot load
+    silently - the item forbids tuning the fusion on holdout scores."""
+    return {"algorithm": META_ALGORITHM, "C": META_C,
+            "class_weight": META_CLASS_WEIGHT, "max_iter": META_MAX_ITER,
+            "seed": SEED}
+
+
+def _meta_block_ok(spec):
+    m = spec.get("meta")
+    return (isinstance(m, dict) and m == meta_spec_block())
+
+
+def _bases_block_ok(spec):
+    """The 'bases' block: one entry per pinned base model, each carrying
+    the sha256 of that model's model.joblib as written when the fusion
+    was trained (a 64-hex string)."""
+    b = spec.get("bases")
+    if not isinstance(b, dict) or set(b) != {name for name, _ in BASES}:
+        return False
+    for name, _ in BASES:
+        e = b[name]
+        if not isinstance(e, dict):
+            return False
+        s = e.get("model_sha256")
+        if not isinstance(s, str) or len(s) != 64:
+            return False
+        try:
+            int(s, 16)
+        except ValueError:
+            return False
+    return True
+
+
+def _spec_ok(spec):
+    return (spec.get("version") == FUSION_VERSION
+            and spec.get("features_version") == pixel_features.FEATURES_VERSION
+            and spec.get("classes") == list(META_CLASSES)
+            and spec.get("n_channels") == N_CHANNELS
+            and spec.get("channel_names") == list(CHANNEL_NAMES)
+            and _meta_block_ok(spec)
+            and _bases_block_ok(spec))
+
+
+def _base_models_ok(spec):
+    """The guard the item asks for: the on-disk base models must be
+    BYTE-IDENTICAL to the ones the fusion was built from. A retrained or
+    swapped base model changes the eight probability channels the meta
+    expects, so the fusion is refused and the report falls back."""
+    for name, _ in BASES:
+        want = spec["bases"][name]["model_sha256"]
+        p = os.path.join(models_base(), name, "model.joblib")
+        if not os.path.exists(p) or sha256_file(p) != want.lower():
+            return False
+    return True
+
+
+def spec_block(bases, oof, nested_cross_strip, train_px, train_class_counts,
+               image, display):
+    """The full spec.json of one fitted fusion model (the trainer's
+    side): the frozen meta recipe, the pinned base digests, the out-of-
+    fold provenance and the nested cross-strip validation table - the
+    only numbers the trainer may compute, all on train strips."""
+    return {
+        "version": FUSION_VERSION,
+        "features_version": pixel_features.FEATURES_VERSION,
+        "classes": list(META_CLASSES),
+        "n_channels": N_CHANNELS,
+        "channel_names": list(CHANNEL_NAMES),
+        "meta": meta_spec_block(),
+        "bases": bases,
+        "oof": oof,
+        "nested_cross_strip": nested_cross_strip,
+        "train_px": int(train_px),
+        "train_class_counts": {str(k): int(v) for k, v in train_class_counts.items()},
+        "image": image,
+        "display": [int(v) for v in display],
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
+def status():
+    """Cheap availability check (no model loading, no torch import).
+
+    Available means the spec is a compatible object AND model.joblib
+    exists AND the pinned base models are byte-identical on disk
+    (loadability of the meta is checked by fusion_load)."""
+    info = {"available": False, "reason": None, "dir": fusion_model_dir(),
+            "version": FUSION_VERSION, "n_channels": N_CHANNELS}
+    if not os.path.exists(_spec_path()):
+        info["reason"] = f"spec not found: {_spec_path()}"
+        return info
+    if not os.path.exists(_model_path()):
+        info["reason"] = f"model file not found: {_model_path()}"
+        return info
+    spec = _read_spec(_spec_path())
+    if spec is None:
+        info["reason"] = f"spec is not a readable object: {_spec_path()}"
+        return info
+    if not _spec_ok(spec):
+        info["reason"] = "spec is stale or incomplete (version/meta/bases)"
+        return info
+    if not _base_models_ok(spec):
+        info["reason"] = ("a pinned base model is absent or no longer "
+                          "byte-identical (pixel-v1 / pixel-dino-v1)")
+        return info
+    info["available"] = True
+    return info
+
+
+def fusion_load():
+    """(meta classifier, spec) of the saved condition-fusion-v1 model,
+    or None when it is absent, stale (version/recipe/channel mismatch),
+    the pinned base models changed, or the model file is corrupt: the
+    caller then falls back to the default condition layer. The meta's
+    own class order must be META_CLASSES, so the probability grid's
+    columns keep their meaning at inference."""
+    if not (os.path.exists(_spec_path()) and os.path.exists(_model_path())):
+        return None
+    spec = _read_spec(_spec_path())
+    if spec is None or not _spec_ok(spec):
+        return None
+    if not _base_models_ok(spec):
+        return None
+    clf = _load_model_file(_model_path())
+    if clf is None:
+        return None
+    if getattr(clf, "n_features_in_", None) != N_CHANNELS:
+        return None
+    if list(np.asarray(clf.classes_).tolist()) != list(META_CLASSES):
+        return None
+    return clf, spec
