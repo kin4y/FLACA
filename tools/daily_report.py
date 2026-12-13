@@ -52,8 +52,8 @@ import cv2  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import (condition, painted_shapes, pixel_dino, pixel_features,  # noqa: E402
-                   pixel_model, scene, topology, tomato_colour)
+from flaca import (colour_context, condition, painted_shapes, pixel_dino,  # noqa: E402
+                   pixel_features, pixel_model, scene, topology, tomato_colour)
 from flaca.io import load_picture, resize_rgb  # noqa: E402
 
 DISPLAY_PX = 1600
@@ -357,6 +357,18 @@ def main():
                          "tile), this falls back to the default "
                          "condition layer and the unflagged report "
                          "stays byte-identical")
+    ap.add_argument("--context-colour", action="store_true",
+                    help="opt-in (item E-18): the multiscale-context "
+                         "colour model (FLACA_MODELS_DIR/ "
+                         "pixel-colour-context-v1, the 43 pixel "
+                         "features + 6 neighbourhood colour means) on "
+                         "the adopted condition's intact paint, with "
+                         "the same frozen tau-2 colour cleanup. The "
+                         "condition layer is unchanged, so "
+                         "labels/condition.png is byte-identical to "
+                         "the default report. Without the model "
+                         "files, or when they are stale, this falls "
+                         "back to the default colour layer")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -450,9 +462,17 @@ def main():
                   "is absent or stale - using the default condition layer",
                   file=sys.stderr)
     colour_cmf = None if args.engine_colour else pixel_model.colour_load()
+    context_loaded = None
+    if args.context_colour and not args.engine_colour:
+        context_loaded = colour_context.context_load()
+        if context_loaded is None:
+            print(f"context-colour: FLACA_MODELS_DIR/{colour_context.CONTEXT_MODEL_VERSION} "
+                  "is absent or stale - using the default colour layer",
+                  file=sys.stderr)
     feats = None
     td = None
-    if cond_loaded is not None or dino_loaded is not None or colour_cmf is not None:
+    if (cond_loaded is not None or dino_loaded is not None or colour_cmf is not None
+            or context_loaded is not None):
         td = tempfile.TemporaryDirectory(prefix="flaca_pixel_")
         feat_path = os.path.join(td.name, "features.mmap")
         pixel_features.write_features_mmap(rgb, feat_path)
@@ -583,6 +603,39 @@ def main():
             if topo_components is not None:
                 topo_components["colour"] = [topology.per_class_components(assign),
                                              topology.per_class_components(tomato_full)]
+        elif context_loaded is not None and cond_proba is not None:
+            # item E-18: the 49-feature multiscale-context palette
+            # (the unchanged 43 flaca.pixel_features + 6 neighbourhood
+            # colour means, flaca.colour_context), cleaned at the
+            # unchanged frozen tau, colour 0 only off the cleaned
+            # condition's intact paint. The condition layer is untouched,
+            # so labels/condition.png is byte-identical to the default
+            # report (the item's guarantee).
+            clf_x, xspec = context_loaded
+            h_x, w_x = rgb.shape[:2]
+            with tempfile.TemporaryDirectory(prefix="flaca_ctx_") as ctxd:
+                ctx_path = os.path.join(ctxd, "context.mmap")
+                colour_context.write_context_mmap(rgb, ctx_path)
+                ctx_stack = colour_context.read_context(ctx_path, (h_x, w_x))
+            colour_proba = colour_context.predict_proba_rows(
+                clf_x, feats, ctx_stack, clf_x.classes_)
+            colour_full = topology.clean_layer(colour_proba,
+                                               [int(c) for c in clf_x.classes_],
+                                               topology.TAU_COLOUR,
+                                               unknown="argmax").astype(np.uint8)
+            colour_lab = np.where(cond_lab == 1, colour_full, 0).astype(np.uint8)
+            col_argmax = np.array([int(c) for c in clf_x.classes_], np.int32)[
+                colour_proba.argmax(axis=-1)]
+            topo_components["colour"] = [topology.per_class_components(col_argmax),
+                                         topology.per_class_components(colour_full)]
+            colour_model_str = (f"pixel-colour-context-v1 ({xspec['algorithm']}, "
+                                f"+6 neighbourhood means) + cleanup tau "
+                                f"{topology.TAU_COLOUR:g}")
+            metrics["colour_model"] = {"algorithm": xspec["algorithm"],
+                                       "slic_size": int(xspec.get("slic_size", 0)),
+                                       "cleanup_tau": topology.TAU_COLOUR,
+                                       "n_features": colour_context.N_FEATURES,
+                                       "context_version": xspec["context_version"]}
         elif cond_proba is not None and colour_cmf is not None:
             # both models present: item E-13's contract. The colour
             # layer cleans its UNZEROED full-frame probabilities, so a
