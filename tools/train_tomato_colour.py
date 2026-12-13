@@ -57,6 +57,15 @@ def peak_mb():
     return r / 1e6 if sys.platform == "darwin" else r / 1e3
 
 
+def per_mode_train_counts(assign, intact, train, k):
+    """Per-mode counts of intact TRAIN pixels: the same valid mask
+    (intact & train) the fit sampled from, so the archived per-mode
+    train evidence is confined to the train strips and sums to
+    n_intact_train (review E-16-1 F4)."""
+    a = np.where(intact & train, np.asarray(assign, np.int32), 0)
+    return [int((a == i + 1).sum()) for i in range(k)]
+
+
 def _grid(path, value):
     """A 1200x1600 label PNG as a bool grid (value == label), resized
     to the display frame when its size differs (nearest)."""
@@ -147,32 +156,39 @@ def main():
     timings["save_seconds"] = round(time.perf_counter() - t0, 2)
 
     # preview: the full-frame nearest-mode assignment on the intact
-    # pixels, painted in each mode's own CIELab colour
+    # pixels, each mode painted in the mean ABSOLUTE CIELab of the
+    # pixels it owns: the fitted L' is a shadow residual, and
+    # rendered as an absolute lightness it clips the palette to
+    # near-black (review E-16-1 F1)
     t0 = time.perf_counter()
+    model_for_assign = {"modes_scaled": fit["modes_scaled"], "mean": fit["mean"],
+                        "std": fit["std"], "threshold": thr}
     assign = tomato_colour.assign_nearest_full(lp, a, b, model)
+    paint = np.where(intact, assign, 0)
+    display = tomato_colour.mode_display_lab(paint,
+                                             tomato_colour.absolute_cielab(rgb),
+                                             model_for_assign, k)
     out = (rgb.astype(np.float32) * 0.35)
-    lab = np.stack([lp, a, b], axis=-1)
     for i in range(k):
-        m = (assign == i + 1) & intact
-        out[m] = np.array(tomato_colour.cielab_to_rgb(fit["modes_lab"][i]),
-                          np.float32)
+        out[paint == i + 1] = np.array(tomato_colour.cielab_to_rgb(display[i]),
+                                       np.float32)
     runs = Path(args.runs)
     runs.mkdir(parents=True, exist_ok=True)
     Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(runs / "preview_palette.png")
 
-    model_for_assign = {"modes_scaled": fit["modes_scaled"], "mean": fit["mean"],
-                        "std": fit["std"], "threshold": thr}
     sample_ids = tomato_colour.assign_nearest(sample_lab, model_for_assign)
+    train_counts = per_mode_train_counts(assign, intact, train, k)
     shares = []
     for i in range(k):
-        rgb_c = tomato_colour.cielab_to_rgb(fit["modes_lab"][i])
+        rgb_c = tomato_colour.cielab_to_rgb(display[i])
         shares.append({
             "id": i + 1,
             "lab": [float(v) for v in fit["modes_lab"][i]],
             "scaled": [float(v) for v in fit["modes_scaled"][i]],
+            "display_lab": [float(v) for v in display[i]],
             "rgb": "#%02x%02x%02x" % rgb_c,
             "sample_share_pct": round(100.0 * float((sample_ids == i + 1).mean()), 2),
-            "intact_train_px": int(((assign == i + 1) & intact).sum()),
+            "intact_train_px": train_counts[i],
         })
     metrics = {
         "image": Path(args.image).name,

@@ -51,6 +51,49 @@ def test_cielab_to_rgb_neutral_stays_neutral_and_round_trips():
     assert all(abs(x - y) <= 1 for x, y in zip(back, (200, 60, 90)))
 
 
+def test_absolute_cielab_is_the_unshaded_lightness():
+    rgb = synth.plaster_photo(w=64, h=48)
+    ciel = tc.absolute_cielab(rgb)
+    want = scene.cv2_lab_to_cielab(scene.lab_cv2(rgb))
+    assert np.array_equal(ciel, want)
+    # the L channel is the ABSOLUTE lightness, not the shadow residual;
+    # a* and b* are identical in both spaces
+    lp, a, b = tc.shadow_cielab_grids(rgb)
+    assert not np.array_equal(ciel[..., 0], lp)
+    assert np.array_equal(ciel[..., 1], a)
+    assert np.array_equal(ciel[..., 2], b)
+
+
+def test_mode_display_lab_uses_absolute_lstar_not_the_residual():
+    # the fitted modes' L' is a NEGATIVE shadow residual (the
+    # benchmark's sit at -2.25 to +1.01); the photo pixels' absolute
+    # L* is a normal mid lightness. The swatch must come from the
+    # photo (review E-16-1 F1).
+    model = {"modes_scaled": np.array([[0.0, -1.0, 0.0], [0.0, 1.0, 0.0]]),
+             "mean": np.array([-2.25, 100.0, 10.0]),
+             "std": np.array([30.0, 10.0, 10.0])}
+    assign = np.ones((4, 4), np.int32)          # mode 1 owns every pixel
+    lab_abs = np.tile([60.0, 5.0, -5.0], (4, 4, 1))
+    display = tc.mode_display_lab(assign, lab_abs, model, 2)
+    # mode 1: the photo pixels' own absolute CIELab, not the residual
+    assert np.allclose(display[0], [60.0, 5.0, -5.0])
+    # rendered, the fitted mode (L' -2.25) is a dark near-black
+    # maroon; the display colour is a normal mid tone - the regression
+    # the review caught
+    fitted = tc.cielab_to_rgb([-2.25, 100.0, 10.0])
+    shown = tc.cielab_to_rgb(display[0])
+    assert max(fitted) < 110
+    assert sum(shown) > 3 * sum(fitted)
+    assert sum(shown) / 3 > 100
+    # mode 2 owns no pixel: fallback at the mean labelled L* (60) with
+    # its fitted a*, b* (110, 10)
+    assert np.allclose(display[1], [60.0, 110.0, 10.0])
+    # nothing labelled at all: everything falls back at L* 50 with
+    # the fitted a*, b* (90, 10 for mode 1)
+    d0 = tc.mode_display_lab(np.zeros((4, 4), np.int32), lab_abs, model, 1)
+    assert np.allclose(d0[0], [50.0, 90.0, 10.0])
+
+
 # --------------------------------------------------------------------------------------
 # The train sample and the frozen scaling
 # --------------------------------------------------------------------------------------
@@ -262,6 +305,59 @@ def test_loaded_model_array_checks(tmp_path, monkeypatch):
     # a model file that unpacks to a non-dict
     joblib.dump("a string", os.path.join(d, "model.joblib"))
     assert tc.tomato_load() is None
+
+
+def test_zero_std_negative_threshold_and_bad_conversion_are_refused(
+        tmp_path, monkeypatch):
+    # review E-16-1 F3: the archive alone must be valid - a zero std
+    # divides by zero at assignment, a negative threshold is no
+    # persistence-gap midpoint, non-numeric arrays cannot be used
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    d = tc.tomato_model_dir()
+    _save(tmp_path, monkeypatch, _spec())
+    bad = {
+        "std zero": dict(_model(), std=np.array([0.0, 10.0, 10.0])),
+        "std negative": dict(_model(), std=np.array([30.0, -1.0, 10.0])),
+        "threshold negative": dict(_model(), threshold=-1.0),
+        "modes not numeric": dict(
+            _model(), modes_scaled=[["a", "b", "c"], ["d", "e", "f"]]),
+    }
+    for name, model in bad.items():
+        joblib.dump(model, os.path.join(d, "model.joblib"))
+        assert tc.tomato_load() is None, name
+        assert tc.tomato_status()["available"] is False, name
+    # the untouched pair loads again
+    joblib.dump(_model(), os.path.join(d, "model.joblib"))
+    assert tc.tomato_load() is not None
+
+
+def test_spec_archive_mismatches_are_refused(tmp_path, monkeypatch):
+    # review E-16-1 F3: the archive must agree with the spec - the
+    # spec check alone cannot catch a tampered archive, the archive
+    # check alone cannot catch a rewritten spec
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    d = tc.tomato_model_dir()
+    _save(tmp_path, monkeypatch, _spec())
+    base = _model()
+    bad = {
+        "one row short": dict(base,
+                              modes_scaled=base["modes_scaled"][:1]),
+        "extra row": dict(base, modes_scaled=np.vstack(
+            [base["modes_scaled"], np.zeros((1, 3))])),
+        "mode values moved": dict(base,
+                                  modes_scaled=base["modes_scaled"] + 0.1),
+        "mean moved": dict(base, mean=np.array([1.0, 100.0, 10.0])),
+        "std moved": dict(base, std=np.array([31.0, 10.0, 10.0])),
+        "threshold moved": dict(base, threshold=9.9),
+    }
+    for name, model in bad.items():
+        joblib.dump(model, os.path.join(d, "model.joblib"))
+        assert tc.tomato_load() is None, name
+        assert tc.tomato_status()["available"] is False, name
+    # the untouched pair still loads
+    joblib.dump(base, os.path.join(d, "model.joblib"))
+    assert tc.tomato_load() is not None
+    assert tc.tomato_status()["available"] is True
 
 
 # --------------------------------------------------------------------------------------

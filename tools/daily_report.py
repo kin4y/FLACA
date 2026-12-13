@@ -232,6 +232,34 @@ def learned_colour_labels(clf, feats, intact, rgb, slic_size):
     return lab.astype(np.uint8)
 
 
+def tomato_colour_sentence(cm, scene_model):
+    """The report.pdf paragraph for the ToMATo palette (item E-16),
+    with the frozen fit settings taken from flaca.tomato_colour's
+    constants - not literals, so the PDF cannot drift from the code
+    that produced the labels (review E-16-1 F2)."""
+    return (f"Color classes are the palette DISCOVERED by ToMATo "
+            f"(flaca.tomato_colour, item E-16): {cm['n_modes']} density "
+            f"modes of the intact paint's shadow-corrected CIELab in the "
+            f"two train strips, fitted with the frozen logDTM/kNN "
+            f"settings (k={tomato_colour.K}, k_DTM={tomato_colour.K_DTM}, "
+            f"dim {tomato_colour.DIM}, q {tomato_colour.Q}; seed "
+            f"{tomato_colour.SEED}, at most {tomato_colour.MAX_SAMPLE:,} "
+            f"pixels). The number of colours is the merge "
+            f"threshold {cm['merge_threshold']:.3f} - the midpoint of "
+            f"the largest gap in the fitted diagram's finite "
+            f"prominences - not a chosen k and never a holdout result. "
+            f"Every pixel of the frame is assigned to the nearest "
+            f"surviving mode in the same scaled space, and the "
+            f"unchanged persistence cleanup (tau "
+            f"{cm['cleanup_tau']:g}) prunes the one-hot mode scores; "
+            f"not paint (0) is applied only where the adopted "
+            f"condition map is not intact. 02_colors.png and labels/"
+            f"colour.png use this one consistent palette; the "
+            f"percentages are of the frame. The scene step "
+            f"(flaca.scene, {scene_model}) still provides the wall mask "
+            f"and the painted shapes.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", required=True)
@@ -432,10 +460,15 @@ def main():
                                                topology.TAU_COLOUR,
                                                unknown="argmax").astype(np.uint8)
             colour_lab = np.where(cond_lab == 1, tomato_full, 0).astype(np.uint8)
-            tomato_palette = []
-            for i in range(k):
-                rgb_c = tomato_colour.cielab_to_rgb(tspec["modes_lab"][i])
-                tomato_palette.append((i + 1, f"mode {i + 1}", rgb_c))
+            # each mode's swatch is the mean ABSOLUTE CIELab of the
+            # pixels it owns: the fitted L' is a shadow residual, and
+            # rendered as an absolute lightness it clips to near-black
+            # (review E-16-1 F1)
+            display = tomato_colour.mode_display_lab(
+                colour_lab, tomato_colour.absolute_cielab(rgb), model_t, k)
+            tomato_palette = [(i + 1, f"mode {i + 1}",
+                               tomato_colour.cielab_to_rgb(display[i]))
+                              for i in range(k)]
             colour_model_str = (f"tomato-colour-v1 ({k} modes, merge threshold "
                                 f"{float(tspec['merge_threshold']):.3f}) + cleanup tau "
                                 f"{topology.TAU_COLOUR:g}")
@@ -614,26 +647,7 @@ def main():
                          "intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
                          "shadow-corrected colour plus local texture; the stucco-lost zones count as loss.")
     if "colour_model" in metrics and metrics["colour_model"].get("method") == "tomato":
-        cm = metrics["colour_model"]
-        colour_sentence = (f"Color classes are the palette DISCOVERED by ToMATo "
-                           f"(flaca.tomato_colour, item E-16): {cm['n_modes']} density "
-                           f"modes of the intact paint's shadow-corrected CIELab in the "
-                           f"two train strips, fitted with the frozen logDTM/kNN "
-                           f"settings (k=10, k_DTM=10, dim 3, q 3; seed 42, at most "
-                           f"50,000 pixels). The number of colours is the merge "
-                           f"threshold {cm['merge_threshold']:.3f} - the midpoint of "
-                           f"the largest gap in the fitted diagram's finite "
-                           f"prominences - not a chosen k and never a holdout result. "
-                           f"Every pixel of the frame is assigned to the nearest "
-                           f"surviving mode in the same scaled space, and the "
-                           f"unchanged persistence cleanup (tau "
-                           f"{cm['cleanup_tau']:g}) prunes the one-hot mode scores; "
-                           f"not paint (0) is applied only where the adopted "
-                           f"condition map is not intact. 02_colors.png and labels/"
-                           f"colour.png use this one consistent palette; the "
-                           f"percentages are of the frame. The scene step "
-                           f"(flaca.scene, {res.model}) still provides the wall mask "
-                           f"and the painted shapes.")
+        colour_sentence = tomato_colour_sentence(metrics["colour_model"], res.model)
     elif "colour_model" in metrics:
         cm = metrics["colour_model"]
         cleaned = (f" Its full-frame probabilities are cleaned with the frozen persistence scale "

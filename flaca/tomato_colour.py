@@ -87,6 +87,17 @@ def shadow_cielab_grids(rgb):
     return ciel[..., 0], ciel[..., 1], ciel[..., 2]
 
 
+def absolute_cielab(rgb):
+    """The photo's ABSOLUTE CIELab (L*, a*, b*), CIE units - the
+    uncorrected lightness, for RENDERING a discovered palette. The
+    fitted modes live in shadow-corrected space (L' = L* - the
+    Gaussian blur of L*), and rendering that residual as if it were
+    an absolute lightness clips the swatches to near-black (review
+    E-16-1 F1). a* and b* are identical in both spaces; only the L
+    channel differs."""
+    return scene.cv2_lab_to_cielab(scene.lab_cv2(np.asarray(rgb)))
+
+
 def cielab_to_rgb(lab):
     """One CIELab triple -> an (r, g, b) uint8 tuple (clipped D65)."""
     lab = np.asarray(lab, np.float64).reshape(1, 1, 3)
@@ -270,6 +281,33 @@ def mode_one_hot(assign, n_modes):
     return np.eye(n_modes + 1, dtype=np.float32)[assign][..., 1:]
 
 
+def mode_display_lab(assign, lab_abs, model, n_modes):
+    """The swatch CIELab of each mode for 02/preview RENDERING: the
+    mean ABSOLUTE CIELab of the photo pixels labelled with that mode
+    (review E-16-1 F1). The fitted modes' L' is a shadow residual,
+    not an absolute lightness, so the swatch lightness comes from the
+    photo pixels themselves; a* and b* are the same in both spaces.
+    A mode with no labelled pixel falls back to its fitted a*, b* at
+    the mean L* of the labelled pixels.
+
+    assign: (h, w) ints, 0 = no label; lab_abs: (h, w, 3) absolute
+    CIELab; model: the loaded palette. Returns (n_modes, 3) float64."""
+    assign = np.asarray(assign)
+    lab_abs = np.asarray(lab_abs, np.float64)
+    modes_lab = unscale_points(np.asarray(model["modes_scaled"], np.float64),
+                               model["mean"], model["std"])
+    out = np.empty((n_modes, 3), np.float64)
+    labelled = assign > 0
+    base_l = float(lab_abs[..., 0][labelled].mean()) if labelled.any() else 50.0
+    for i in range(n_modes):
+        m = assign == i + 1
+        if m.any():
+            out[i] = lab_abs[m].mean(axis=0)
+        else:
+            out[i] = [base_l, modes_lab[i, 1], modes_lab[i, 2]]
+    return out
+
+
 # --------------------------------------------------------------------------------------
 # The saved model: $FLACA_MODELS_DIR/tomato-colour-v1
 # --------------------------------------------------------------------------------------
@@ -354,33 +392,61 @@ def _load_model_file(path):
 
 
 def _model_arrays_ok(model):
-    """The loaded dict holds the four arrays with the right shapes
-    and finite values (a torn-off archive that joblib still unpacks
-    is absent, not a half model)."""
+    """The loaded dict holds the four arrays with the right shapes and
+    finite values, a strictly positive scaling, and a nonnegative
+    merge threshold (review E-16-1 F3: a zero std would divide by
+    zero at assignment, a negative threshold is no persistence-gap
+    midpoint). A torn-off archive that joblib still unpacks is absent,
+    not a half model, and so is one that will not convert to floats."""
     if not isinstance(model, dict):
         return False
-    ms = model.get("modes_scaled")
-    if ms is None:
+    try:
+        ms = np.asarray(model.get("modes_scaled"), np.float64)
+        mean = np.asarray(model.get("mean"), np.float64)
+        std = np.asarray(model.get("std"), np.float64)
+        t = model.get("threshold")
+        if isinstance(t, np.ndarray) and t.shape == ():
+            t = t.item()
+    except (TypeError, ValueError):
         return False
-    ms = np.asarray(ms, np.float64)
     if ms.ndim != 2 or ms.shape[1] != 3 or ms.shape[0] < 1 \
             or not np.all(np.isfinite(ms)):
         return False
-    ok = True
-    for key in ("mean", "std"):
-        v = model.get(key)
-        if v is None:
-            return False
-        v = np.asarray(v, np.float64)
-        if v.shape != (3,) or not np.all(np.isfinite(v)):
-            return False
-    t = model.get("threshold")
-    if isinstance(t, np.ndarray) and t.shape == ():
-        t = t.item()
+    if mean.shape != (3,) or not np.all(np.isfinite(mean)):
+        return False
+    if std.shape != (3,) or not np.all(np.isfinite(std)) or not np.all(std > 0):
+        return False
     if not isinstance(t, (int, float)) or isinstance(t, bool) \
-            or not math.isfinite(t):
-        ok = False
-    return bool(ok)
+            or not math.isfinite(t) or t < 0:
+        return False
+    return True
+
+
+def _archive_matches_spec(model, spec):
+    """The archive's arrays agree with the separately validated spec:
+    the same number of mode rows, the same scaling and the same merge
+    threshold (review E-16-1 F3). The spec check alone cannot catch
+    an archive tampered after the save, and the archive check alone
+    cannot catch a rewritten spec, so a pair that disagrees is
+    absent, not a half model."""
+    try:
+        ms = np.asarray(model["modes_scaled"], np.float64)
+        mean = np.asarray(model["mean"], np.float64).reshape(3)
+        std = np.asarray(model["std"], np.float64).reshape(3)
+        t = model["threshold"]
+        if isinstance(t, np.ndarray) and t.shape == ():
+            t = t.item()
+    except (KeyError, TypeError, ValueError):
+        return False
+    if ms.ndim != 2 or ms.shape[1] != 3 or ms.shape[0] != int(spec["n_modes"]):
+        return False
+    if not np.array_equal(ms, np.asarray(spec["modes_scaled"], np.float64)):
+        return False
+    if not np.array_equal(mean, np.asarray(spec["mean"], np.float64)):
+        return False
+    if not np.array_equal(std, np.asarray(spec["std"], np.float64)):
+        return False
+    return float(t) == float(spec["merge_threshold"])
 
 
 def save_tomato_model(model, spec, directory=None):
@@ -409,7 +475,8 @@ def tomato_status():
     spec = _read_spec(_spec_path())
     if spec is None or not _tomato_spec_ok(spec):
         return {"available": False, "dir": d}
-    available = _model_arrays_ok(_load_model_file(_model_path()))
+    model = _load_model_file(_model_path())
+    available = _model_arrays_ok(model) and _archive_matches_spec(model, spec)
     return {"available": bool(available), "n_modes": spec.get("n_modes"),
             "merge_threshold": spec.get("merge_threshold"), "dir": d}
 
@@ -425,7 +492,7 @@ def tomato_load():
     if spec is None or not _tomato_spec_ok(spec):
         return None
     model = _load_model_file(_model_path())
-    if not _model_arrays_ok(model):
+    if not _model_arrays_ok(model) or not _archive_matches_spec(model, spec):
         return None
     k = int(spec["n_modes"])
     model = {"modes_scaled": np.asarray(model["modes_scaled"], np.float64)[:k],

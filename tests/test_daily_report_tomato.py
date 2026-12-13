@@ -17,12 +17,19 @@ import sys
 
 import joblib  # noqa: F401  (kept so the archive format matches the trainer)
 import numpy as np
+import pytest
 from PIL import Image
 
 import flaca.features as features
 import synth
 from flaca import tomato_colour as tc, topology
 from flaca.io import load_picture
+
+try:
+    from pypdf import PdfReader
+    HAVE_PYPDF = True
+except ImportError:      # pypdf is not a test-image dependency; the
+    HAVE_PYPDF = False  # PDF text test skips without it
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DAILY_REPORT = os.path.join(HERE, "..", "tools", "daily_report.py")
@@ -139,6 +146,13 @@ def test_tomato_palette_drives_02_and_the_colour_labels(tmp_path, monkeypatch):
     assert cm["method"] == "tomato" and cm["n_modes"] == 2
     assert cm["cleanup_tau"] == topology.TAU_COLOUR
     assert [m["name"] for m in cm["modes"]] == ["mode 1", "mode 2"]
+    # the swatches are the mean ABSOLUTE lightness of the pixels each
+    # mode owns: the fitted residual L' (mean 0 in this model) must
+    # not clip the palette to near-black (review E-16-1 F1)
+    for m in cm["modes"]:
+        hexc = m["hex"].lstrip("#")
+        r, g, b = (int(hexc[i:i + 2], 16) for i in (0, 2, 4))
+        assert (r + g + b) / 3 > 60, m
     assert [c["name"] for c in metrics["colors_learned"]] == \
         ["not paint", "mode 1", "mode 2"]
     assert os.path.exists(os.path.join(out, "02_colors.png"))
@@ -182,3 +196,31 @@ def test_tomato_run_keeps_condition_labels_byte_identical(tmp_path,
               "rb") as f:
         b = f.read()
     assert a == b
+
+
+def test_tomato_pdf_sentence_uses_the_frozen_constants():
+    # review E-16-1 F2: the PDF recipe comes from flaca.tomato_colour's
+    # constants, not stale literals
+    cm = {"n_modes": 5, "merge_threshold": 6.68352183078834,
+          "cleanup_tau": topology.TAU_COLOUR}
+    s = daily.tomato_colour_sentence(cm, "scene+texture v1")
+    for expect in (f"k={tc.K},", f"k_DTM={tc.K_DTM},", f"dim {tc.DIM},",
+                   f"q {tc.Q};", f"seed {tc.SEED},",
+                   f"at most {tc.MAX_SAMPLE:,} pixels", "6.684"):
+        assert expect in s, expect
+    assert "k=10" not in s      # the stale literal the review caught
+
+
+@pytest.mark.skipif(not HAVE_PYPDF, reason="pypdf not installed")
+def test_tomato_report_pdf_carries_the_frozen_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path / "models"))
+    _save_tomato_model(str(tmp_path / "models"))
+    photo = _save_photo(tmp_path)
+    out = str(tmp_path / "out")
+    _run_report(photo, out, monkeypatch, extra=("--tomato-colour",))
+    with open(os.path.join(out, "report.pdf"), "rb") as f:
+        text = " ".join((page.extract_text() or "")
+                        for page in PdfReader(f).pages).split()
+    text = " ".join(text)
+    assert f"k={tc.K}, k_DTM={tc.K_DTM}" in text
+    assert f"seed {tc.SEED}, at most {tc.MAX_SAMPLE:,} pixels" in text
