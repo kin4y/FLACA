@@ -28,8 +28,10 @@ classifier plus a spec.json that pins the sha256 of the two base
 models' model.joblib files. The guarded loader (the flaca.pixel_dino
 pattern) refuses to run the fusion unless the on-disk base models are
 byte-identical to the pinned ones - so the report can never fuse
-something else silently. A stale, incomplete or corrupt spec or model
-counts as absent, and the daily report falls back to the default
+something else silently. The model file itself is checked against the
+frozen meta recipe as well: a re-saved classifier trained with other
+hyperparameters does not load. A stale, incomplete or corrupt spec or
+model counts as absent, and the daily report falls back to the default
 condition layer instead of crashing.
 """
 import hashlib
@@ -52,12 +54,17 @@ assert sum(n for _, n in BASES) == N_CHANNELS
 
 # The meta-classifier recipe (item E-20): one fixed class-balanced
 # multinomial logistic regression. No tuning, ever: C, the class weight,
-# the seed and the iteration cap are frozen here and stamped into the
-# spec, which the loader refuses on a mismatch.
+# the solver and the regularization contract (pure l2: sklearn 1.8+
+# spells penalty through l1_ratio, and 0.0 is l2), the seed and the
+# iteration cap are frozen here and stamped into the spec, which the
+# loader refuses on a mismatch; the loaded model file is checked
+# against the same constants.
 META_ALGORITHM = "logreg"
 META_C = 1.0
 META_CLASS_WEIGHT = "balanced"
 META_MAX_ITER = 2000
+META_SOLVER = "lbfgs"
+META_L1_RATIO = 0.0
 
 CHANNEL_NAMES = (tuple(f"pixel-v1 p{c}" for c in META_CLASSES)
                  + tuple(f"pixel-dino-v1 p{c}" for c in META_CLASSES))
@@ -112,7 +119,9 @@ def fit_meta(X, y):
     one regularized multinomial model - no one-vs-rest combination."""
     from sklearn.linear_model import LogisticRegression
     clf = LogisticRegression(max_iter=META_MAX_ITER, C=META_C,
-                             class_weight=META_CLASS_WEIGHT, random_state=SEED)
+                             class_weight=META_CLASS_WEIGHT,
+                             solver=META_SOLVER, l1_ratio=META_L1_RATIO,
+                             random_state=SEED)
     return clf.fit(np.asarray(X, np.float64), np.asarray(y).ravel())
 
 
@@ -189,6 +198,29 @@ def meta_spec_block():
 def _meta_block_ok(spec):
     m = spec.get("meta")
     return (isinstance(m, dict) and m == meta_spec_block())
+
+
+def _meta_model_ok(clf):
+    """The MODEL FILE itself must be the frozen recipe: a
+    LogisticRegression with the frozen C, class weight, solver,
+    regularization contract (pure l2, l1_ratio 0.0), iteration cap and
+    seed (review E-20-1 F1). The spec's meta block alone is not the
+    contract - a re-saved model file trained with other hyperparameters
+    must not load, whatever the spec claims."""
+    from sklearn.linear_model import LogisticRegression
+    if not isinstance(clf, LogisticRegression):
+        return False
+    if clf.solver != META_SOLVER:
+        return False
+    if not hasattr(clf, "l1_ratio") or clf.l1_ratio != META_L1_RATIO:
+        return False
+    if clf.C != META_C or clf.max_iter != META_MAX_ITER:
+        return False
+    if clf.class_weight != META_CLASS_WEIGHT:
+        return False
+    if clf.random_state != SEED:
+        return False
+    return True
 
 
 def _bases_block_ok(spec):
@@ -291,10 +323,12 @@ def status():
 def fusion_load():
     """(meta classifier, spec) of the saved condition-fusion-v1 model,
     or None when it is absent, stale (version/recipe/channel mismatch),
-    the pinned base models changed, or the model file is corrupt: the
-    caller then falls back to the default condition layer. The meta's
-    own class order must be META_CLASSES, so the probability grid's
-    columns keep their meaning at inference."""
+    the pinned base models or specs changed, the model file is corrupt,
+    or the model file is not the frozen meta recipe itself (a re-tuned
+    classifier dumped over model.joblib, review E-20-1 F1): the caller
+    then falls back to the default condition layer. The meta's own
+    class order must be META_CLASSES, so the probability grid's columns
+    keep their meaning at inference."""
     if not (os.path.exists(_spec_path()) and os.path.exists(_model_path())):
         return None
     spec = _read_spec(_spec_path())
@@ -303,7 +337,7 @@ def fusion_load():
     if not _base_models_ok(spec):
         return None
     clf = _load_model_file(_model_path())
-    if clf is None:
+    if clf is None or not _meta_model_ok(clf):
         return None
     if getattr(clf, "n_features_in_", None) != N_CHANNELS:
         return None

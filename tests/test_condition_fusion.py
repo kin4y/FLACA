@@ -27,16 +27,15 @@ def _toy_base_file(directory, name, payload=b"toy-base-model-bytes"):
     return os.path.join(d, "model.joblib")
 
 
-def _toy_meta(X=None, y=None, n=800, seed=0):
-    """A logistic meta-model on 8 channels with all four classes."""
-    from sklearn.linear_model import LogisticRegression
-    rng = np.random.default_rng(seed)
+def _toy_meta(X=None, y=None, n=800):
+    """A meta-model in the FROZEN recipe (the loader's contract) on 8
+    channels with all four classes."""
+    rng = np.random.default_rng(0)
     if X is None:
         X = rng.normal(size=(n, cf.N_CHANNELS)).astype(np.float32)
     if y is None:
         y = (np.arange(n) % 4).astype(np.int32) + 1
-    clf = LogisticRegression(max_iter=200, random_state=0).fit(X, y)
-    return clf
+    return cf.fit_meta(X, y)
 
 
 def _save_fusion(models_dir, meta=None, bases=None, spec=None):
@@ -81,6 +80,8 @@ def test_fit_meta_is_the_fixed_recipe(tmp_path, monkeypatch):
     assert clf.class_weight == cf.META_CLASS_WEIGHT
     assert clf.random_state == cf.SEED
     assert clf.max_iter == cf.META_MAX_ITER
+    assert clf.solver == cf.META_SOLVER
+    assert clf.l1_ratio == cf.META_L1_RATIO
     assert list(clf.classes_) == list(META_CLASSES)
     assert clf.n_features_in_ == cf.N_CHANNELS
     # deterministic: a second fit on the same rows is identical
@@ -132,6 +133,51 @@ def test_spec_block_roundtrips_through_the_loader(tmp_path, monkeypatch):
     assert spec2 == spec
     assert meta.n_features_in_ == cf.N_CHANNELS
     assert cf.status()["available"] is True
+
+
+def test_loader_rejects_a_retuned_meta_model_file(tmp_path, monkeypatch):
+    # review E-20-1 F1: the frozen recipe is verified on the MODEL FILE,
+    # not only in spec.json. A differently-configured classifier dumped
+    # over model.joblib (spec untouched) must not load.
+    models = _setup_models(tmp_path)
+    monkeypatch.setenv("FLACA_MODELS_DIR", models)
+    _save_fusion(models)
+    assert cf.fusion_load() is not None
+    from sklearn.linear_model import LogisticRegression
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(800, cf.N_CHANNELS)).astype(np.float32)
+    y = (np.arange(800) % 4).astype(np.int32) + 1
+    frozen = {"max_iter": cf.META_MAX_ITER, "C": cf.META_C,
+              "class_weight": cf.META_CLASS_WEIGHT,
+              "solver": cf.META_SOLVER, "l1_ratio": cf.META_L1_RATIO,
+              "random_state": cf.SEED}
+    d = os.path.join(models, cf.FUSION_VERSION)
+    model_p = os.path.join(d, "model.joblib")
+
+    def _save_bad(**over):
+        kw = dict(frozen)
+        kw.update(over)
+        joblib.dump(LogisticRegression(**kw).fit(X, y), model_p)
+
+    # the reviewer's exact scenario: C=10, no class weight, 300 iters,
+    # seed 7 - spec.json still claims the frozen recipe
+    _save_bad(C=10.0, class_weight=None, max_iter=300, random_state=7)
+    assert cf.fusion_load() is None
+    # each frozen attribute is the contract, one at a time
+    for over in ({"C": 10.0}, {"class_weight": None}, {"max_iter": 300},
+                 {"random_state": 7}, {"solver": "newton-cholesky"},
+                 {"solver": "saga", "l1_ratio": 1.0}):
+        _save_bad(**over)
+        assert cf.fusion_load() is None, over
+    # ...and the contract is a LogisticRegression at all: a boosted
+    # meta with the same 8 features and 4 classes must not load either
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    joblib.dump(HistGradientBoostingClassifier(random_state=0).fit(X, y),
+                model_p)
+    assert cf.fusion_load() is None
+    # the frozen recipe loads again once the model file is restored
+    _save_fusion(models)
+    assert cf.fusion_load() is not None
 
 
 def test_loader_rejects_a_stale_meta_recipe(tmp_path, monkeypatch):

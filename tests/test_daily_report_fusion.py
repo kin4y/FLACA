@@ -158,12 +158,13 @@ def _save_toy_dino(models_dir, algorithm="logreg", slic_size=0):
 
 def _save_toy_fusion(models_dir, spec=None):
     """A valid fusion model pinning the digests of the base models that
-    sit on disk in models_dir at call time."""
-    from sklearn.linear_model import LogisticRegression
+    sit on disk in models_dir at call time. The meta is fitted with the
+    FROZEN recipe (cf.fit_meta): the loader verifies the model file is
+    that recipe (review E-20-1 F1)."""
     rng = np.random.default_rng(4)
     X = rng.normal(size=(2000, cf.N_CHANNELS)).astype(np.float32)
     y = (np.arange(2000) % 4).astype(np.int32) + 1
-    meta = LogisticRegression(max_iter=200, random_state=0).fit(X, y)
+    meta = cf.fit_meta(X, y)
     bases = {name: {"model_sha256": cf.base_model_sha256(name)} for name, _ in cf.BASES}
     d = os.path.join(models_dir, cf.FUSION_VERSION)
     os.makedirs(d, exist_ok=True)
