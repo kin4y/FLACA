@@ -10,3 +10,9 @@ onnxruntime==1.31.0
 # (about 88 MB, Apache-2.0) goes into FLACA_MODELS_DIR, see flaca/features.py.
 torch==2.15.0
 timm==1.0.32
+
+# Persistence cross-check (flaca/topology.py, item E-13): GUDHI's
+# MIT-licensed CubicalComplex verifies the signed-distance component
+# lifetimes the topology cleanup prunes with. The cleanup itself runs on
+# pure NumPy/SciPy; without GUDHI the cross-check test simply skips.
+gudhi==3.13.0
