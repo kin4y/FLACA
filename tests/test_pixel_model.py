@@ -251,6 +251,142 @@ def test_save_load_roundtrip_and_status(tmp_path, monkeypatch):
     assert pm.status()["available"] is False
 
 
+def test_corrupt_model_files_count_as_absent(tmp_path, monkeypatch):
+    # item E-11: a half-written (torn-off) model or spec file must count
+    # as absent - the report falls back to the engine, it does not crash
+    import os
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    X, y = _blobs(1500)
+    d = pm.model_dir()
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(pm.fit_model("hgb", X, y), os.path.join(d, "model.joblib"))
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(_spec(), f)
+    assert pm.load() is not None and pm.status()["available"] is True
+    with open(os.path.join(d, "model.joblib"), "wb") as f:
+        f.write(b"not a joblib archive")
+    assert pm.load() is None
+    # the spec is still valid here: 'available' means loadable, so
+    # status must already say absent (review E-11-1 F2)
+    assert pm.status()["available"] is False
+    with open(os.path.join(d, "spec.json"), "wb") as f:
+        f.write(b"{ not json")
+    assert pm.load() is None
+    assert pm.status()["available"] is False
+    # the colour layer behaves the same way
+    d2 = pm.colour_model_dir()
+    os.makedirs(d2, exist_ok=True)
+    joblib.dump(pm.fit_model("logreg", X, y), os.path.join(d2, "model.joblib"))
+    spec = {"version": pm.COLOUR_VERSION,
+            "features_version": pixel_features.FEATURES_VERSION,
+            "algorithm": "logreg", "slic_size": 0,
+            "n_features": pixel_features.N_FEATURES,
+            "feature_names": list(pixel_features.FEATURE_NAMES),
+            "classes": list(pm.COLOUR_CLASSES)}
+    with open(os.path.join(d2, "spec.json"), "w") as f:
+        json.dump(spec, f)
+    assert pm.colour_load() is not None and pm.colour_status()["available"] is True
+    with open(os.path.join(d2, "model.joblib"), "wb") as f:
+        f.write(b"not a joblib archive")
+    assert pm.colour_load() is None
+    assert pm.colour_status()["available"] is False
+    with open(os.path.join(d2, "spec.json"), "wb") as f:
+        f.write(b"{ not json")
+    assert pm.colour_load() is None
+    assert pm.colour_status()["available"] is False
+
+
+def test_valid_non_object_specs_count_as_absent(tmp_path, monkeypatch):
+    # review E-11-1 F1: spec.json may hold valid JSON that is not an
+    # object (null, an array, a scalar, a string). The loaders must
+    # treat it as absent, not raise AttributeError on spec.get.
+    import os
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    X, y = _blobs(1500)
+    d = pm.model_dir()
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(pm.fit_model("hgb", X, y), os.path.join(d, "model.joblib"))
+    for value in (None, [1, 2], 42, "pixel-v1"):
+        with open(os.path.join(d, "spec.json"), "w") as f:
+            json.dump(value, f)
+        assert pm.load() is None
+        assert pm.status()["available"] is False
+    d2 = pm.colour_model_dir()
+    os.makedirs(d2, exist_ok=True)
+    joblib.dump(pm.fit_model("logreg", X, y), os.path.join(d2, "model.joblib"))
+    for value in (None, [1, 2], 42, "pixel-colour-v1"):
+        with open(os.path.join(d2, "spec.json"), "w") as f:
+            json.dump(value, f)
+        assert pm.colour_load() is None
+        assert pm.colour_status()["available"] is False
+    # a valid dict spec loads again: the model file was never the problem
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(_spec(), f)
+    assert pm.load() is not None and pm.status()["available"] is True
+
+
+def test_incomplete_object_specs_count_as_absent(tmp_path, monkeypatch):
+    # review E-11-2 F1: an object spec that is missing the algorithm
+    # (or has a disallowed algorithm / a bad SLIC size) must count as
+    # absent - the unflagged default report would otherwise KeyError on
+    # spec['algorithm'] instead of falling back to the engine.
+    import os
+    monkeypatch.setenv("FLACA_MODELS_DIR", str(tmp_path))
+    X, y = _blobs(1500)
+    d = pm.model_dir()
+    os.makedirs(d, exist_ok=True)
+    joblib.dump(pm.fit_model("hgb", X, y), os.path.join(d, "model.joblib"))
+    base = _spec()
+    broken_no_algorithm = {k: v for k, v in base.items() if k != "algorithm"}
+    for broken in (broken_no_algorithm,
+                   dict(base, algorithm="xgboost"),
+                   dict(base, slic_size="fast"),
+                   dict(base, slic_size=64)):
+        with open(os.path.join(d, "spec.json"), "w") as f:
+            json.dump(broken, f)
+        assert pm.load() is None
+        assert pm.status()["available"] is False
+    # the colour layer behaves the same way
+    d2 = pm.colour_model_dir()
+    os.makedirs(d2, exist_ok=True)
+    joblib.dump(pm.fit_model("logreg", X, y), os.path.join(d2, "model.joblib"))
+    cbase = {"version": pm.COLOUR_VERSION,
+             "features_version": pixel_features.FEATURES_VERSION,
+             "algorithm": "logreg", "slic_size": 0,
+             "n_features": pixel_features.N_FEATURES,
+             "feature_names": list(pixel_features.FEATURE_NAMES),
+             "classes": list(pm.COLOUR_CLASSES)}
+    cno_algorithm = {k: v for k, v in cbase.items() if k != "algorithm"}
+    for broken in (cno_algorithm,
+                   dict(cbase, algorithm="xgboost"),
+                   dict(cbase, slic_size=64)):
+        with open(os.path.join(d2, "spec.json"), "w") as f:
+            json.dump(broken, f)
+        assert pm.colour_load() is None
+        assert pm.colour_status()["available"] is False
+    # the complete specs load again
+    with open(os.path.join(d, "spec.json"), "w") as f:
+        json.dump(base, f)
+    with open(os.path.join(d2, "spec.json"), "w") as f:
+        json.dump(cbase, f)
+    assert pm.load() is not None and pm.colour_load() is not None
+
+
+def test_predict_proba_rows_chunked_is_exact():
+    # item E-13: the cleanup needs the probabilities, not the argmax -
+    # the row-chunked grid must equal the one-shot predict_proba
+    from sklearn.linear_model import LogisticRegression
+    rng = np.random.default_rng(3)
+    feats = rng.random((20, 17, 5))
+    clf = LogisticRegression().fit(feats.reshape(-1, 5), rng.integers(0, 3, 20 * 17))
+    got = pm.predict_proba_rows(clf, feats, clf.classes_, row_chunk=3)
+    want = clf.predict_proba(feats.reshape(-1, 5)).reshape(20, 17, -1)
+    assert got.shape == (20, 17, len(clf.classes_))
+    assert np.allclose(got, want, atol=1e-6)
+    with pytest.raises(ValueError):
+        pm.predict_proba_rows(clf, feats, [1, 0, 2])
+
+
 # --------------------------------------------------------------------------------------
 # The colour layer (item E-10)
 # --------------------------------------------------------------------------------------

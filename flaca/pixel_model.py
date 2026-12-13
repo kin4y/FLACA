@@ -8,11 +8,15 @@ cross-strip validation table). The env var is read at call time so tests
 and the lab can point it anywhere; without it the repo's models/ dir is
 used, the flaca.smart pattern.
 
-The daily report treats the model as an experiment: it is used for 03
-and labels/condition.png only with an explicit switch and the files
-present; otherwise (or when load() returns None on missing/stale files)
-the flaca.condition engine takes over, so the app and the report work
-without the model.
+The daily report uses the model by default when its files are present
+and compatible (item E-11, the planner-authorized flip of the validated
+0.729 holdout run); --engine-condition / --engine-colour force the
+engines for ablations. When load() returns None - missing, stale or
+unreadable files - the engine takes over automatically, so the app and
+the report work without the model. With both models present the report
+also cleans the full-frame predict_proba grids with the frozen
+persistence scales (flaca.topology, item E-13) before writing 02, 03
+and the contract labels.
 """
 import json
 import os
@@ -57,6 +61,45 @@ COLOUR_RGB = {1: (31, 58, 147), 2: (127, 179, 230), 3: (23, 190, 207),
 COLOUR_NOT_PAINT_RGB = (255, 245, 220)   # 0: not paint (plaster, stains, not mural)
 
 
+# --------------------------------------------------------------------------------------
+# Shared file helpers: a corrupt file counts as absent, not a crash (item E-11:
+# the unflagged report's default depends on these loaders)
+# --------------------------------------------------------------------------------------
+
+def _read_spec(path):
+    """spec.json as a dict, or None when the file is missing, is not
+    JSON, or is valid JSON that is not an object (null, an array, a
+    scalar): a half-written or otherwise unusable spec counts as
+    absent, so the report falls back to the engine instead of raising
+    AttributeError on spec.get (review E-11-1 F1)."""
+    try:
+        with open(path) as f:
+            spec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return spec if isinstance(spec, dict) else None
+
+
+def _load_model_file(path):
+    """model.joblib as a classifier, or None when the file is corrupt
+    or unreadable: a torn-off joblib archive counts as absent (item
+    E-11). status() uses the same check, so 'available' really means
+    'loadable' (review E-11-1 F2)."""
+    try:
+        return joblib.load(path)
+    except Exception:
+        return None
+
+
+def _spec_metadata_ok(spec):
+    """The metadata the report renders from a spec: an allowed
+    algorithm and a valid SLIC size (review E-11-2 F1: an object spec
+    missing 'algorithm' used to pass validation and KeyError the
+    unflagged report). A missing or wrongly typed value counts as
+    absent, so the engine fallback takes over."""
+    return spec.get("algorithm") in ALGORITHMS and spec.get("slic_size") in SLIC_SIZES
+
+
 def colour_model_dir():
     """Where the colour model lives: $FLACA_MODELS_DIR/pixel-colour-v1 (or the
     repo's models/ dir). Separate from the condition model: the two layers are
@@ -79,31 +122,43 @@ def _colour_spec_ok(spec):
             and spec.get("features_version") == pixel_features.FEATURES_VERSION
             and spec.get("n_features") == pixel_features.N_FEATURES
             and spec.get("feature_names") == list(pixel_features.FEATURE_NAMES)
-            and spec.get("classes") == list(COLOUR_CLASSES))
+            and spec.get("classes") == list(COLOUR_CLASSES)
+            and _spec_metadata_ok(spec))
 
 
 def colour_status():
-    """For the UI and the report: is the colour model present and loadable?"""
+    """For the UI and the report: is the colour model present and
+    loadable? Available means spec.json is a compatible object AND
+    model.joblib actually loads: a corrupt spec (bad JSON or a valid
+    non-object), an incomplete spec (missing algorithm or a bad SLIC
+    size) or a corrupt model file counts as absent, so the report
+    falls back to the engine, not crash (items E-11/E-13)."""
     if not (os.path.exists(_colour_spec_path()) and os.path.exists(_colour_model_path())):
         return {"available": False, "dir": colour_model_dir()}
-    with open(_colour_spec_path()) as f:
-        spec = json.load(f)
-    return {"available": bool(_colour_spec_ok(spec)),
+    spec = _read_spec(_colour_spec_path())
+    if spec is None:
+        return {"available": False, "dir": colour_model_dir()}
+    available = _colour_spec_ok(spec) and _load_model_file(_colour_model_path()) is not None
+    return {"available": bool(available),
             "algorithm": spec.get("algorithm"),
             "slic_size": spec.get("slic_size"),
             "dir": colour_model_dir()}
 
 
 def colour_load():
-    """(classifier, spec) of the saved colour model, or None when it is absent
-    or stale: the caller then falls back to the engine's colour classes."""
+    """(classifier, spec) of the saved colour model, or None when it is
+    absent, stale (version/feature mismatch or incomplete metadata) or
+    unreadable (corrupt spec or model file): the caller then falls
+    back to the engine's colour classes."""
     if not (os.path.exists(_colour_spec_path()) and os.path.exists(_colour_model_path())):
         return None
-    with open(_colour_spec_path()) as f:
-        spec = json.load(f)
-    if not _colour_spec_ok(spec):
+    spec = _read_spec(_colour_spec_path())
+    if spec is None or not _colour_spec_ok(spec):
         return None
-    return joblib.load(_colour_model_path()), spec
+    clf = _load_model_file(_colour_model_path())
+    if clf is None:
+        return None
+    return clf, spec
 
 
 def model_dir():
@@ -127,31 +182,45 @@ def _spec_ok(spec):
     return (spec.get("version") == PIXEL_VERSION
             and spec.get("features_version") == pixel_features.FEATURES_VERSION
             and spec.get("n_features") == pixel_features.N_FEATURES
-            and spec.get("feature_names") == list(pixel_features.FEATURE_NAMES))
+            and spec.get("feature_names") == list(pixel_features.FEATURE_NAMES)
+            and _spec_metadata_ok(spec))
 
 
 def status():
-    """For the UI and the report: is the model present and loadable?"""
+    """For the UI and the report: is the model present and loadable?
+
+    Available means spec.json is a compatible object (including the
+    algorithm / SLIC size metadata the report renders) AND
+    model.joblib actually loads: a corrupt spec (bad JSON or a valid
+    non-object), an incomplete spec or a corrupt model file counts as
+    absent, so the report falls back to the engine, not crash
+    (items E-11/E-13)."""
     if not (os.path.exists(_spec_path()) and os.path.exists(_model_path())):
         return {"available": False, "dir": model_dir()}
-    with open(_spec_path()) as f:
-        spec = json.load(f)
-    return {"available": bool(_spec_ok(spec)),
+    spec = _read_spec(_spec_path())
+    if spec is None:
+        return {"available": False, "dir": model_dir()}
+    available = _spec_ok(spec) and _load_model_file(_model_path()) is not None
+    return {"available": bool(available),
             "algorithm": spec.get("algorithm"),
             "slic_size": spec.get("slic_size"),
             "dir": model_dir()}
 
 
 def load():
-    """(classifier, spec) of the saved model, or None when it is absent
-    or stale (version/feature mismatch): the caller then falls back."""
+    """(classifier, spec) of the saved model, or None when it is absent,
+    stale (version/feature mismatch or incomplete metadata) or
+    unreadable (corrupt spec or model file): the caller then falls
+    back to the engine."""
     if not (os.path.exists(_spec_path()) and os.path.exists(_model_path())):
         return None
-    with open(_spec_path()) as f:
-        spec = json.load(f)
-    if not _spec_ok(spec):
+    spec = _read_spec(_spec_path())
+    if spec is None or not _spec_ok(spec):
         return None
-    return joblib.load(_model_path()), spec
+    clf = _load_model_file(_model_path())
+    if clf is None:
+        return None
+    return clf, spec
 
 
 # --------------------------------------------------------------------------------------
@@ -193,6 +262,29 @@ def predict_colour(clf, feats, intact, row_chunk=128):
             continue
         X = np.ascontiguousarray(feats[r0:r1][sub])
         out[r0:r1][sub] = clf.predict(X)
+    return out
+
+
+def predict_proba_rows(clf, feats, classes, row_chunk=128):
+    """Row-chunked predict_proba as an (H, W, C) float32 grid.
+
+    Column i of the grid is the model's probability of classes[i]; the
+    caller passes the model's own class order (clf.classes_), so the
+    grid's columns are the predict_proba columns as-is. The persistence
+    cleanup (flaca.topology, item E-13) needs the probabilities, not the
+    argmax, so that a pixel whose class was pruned can be reassigned to
+    the best remaining class. The chunked path is exact, as in
+    predict_rows."""
+    feats = np.asarray(feats)
+    h, w, f = feats.shape
+    classes = np.asarray(classes)
+    if list(np.asarray(clf.classes_).tolist()) != [int(c) for c in classes]:
+        raise ValueError("classes must be the model's own class order")
+    out = np.zeros((h, w, len(classes)), np.float32)
+    for r0 in range(0, h, row_chunk):
+        r1 = min(h, r0 + row_chunk)
+        p = clf.predict_proba(np.ascontiguousarray(feats[r0:r1].reshape(-1, f)))
+        out[r0:r1] = p.reshape(r1 - r0, w, -1)
     return out
 
 
