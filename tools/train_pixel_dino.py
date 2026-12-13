@@ -6,16 +6,22 @@
 The one-change ablation of goal 2c against the 43-feature baseline
 (item E-9): the SAME HGB recipe, the SAME corrected protocol -
 cross-strip validation in both directions scored on the held-out strip
-only (flaca.pixel_model.validation_iou), seed 42, the proportional
-200,000-pixel cap per fit, the nonzero condition labels only - and SLIC
-0, the cleanup the report applies with its frozen persistence scale.
+only (flaca.pixel_model.validation_iou), each validation fold's DINO
+PCA fitted on that fold's own train strip's tokens only (review
+E-17-1 F1), seed 42, the proportional 200,000-pixel cap per fit, the
+nonzero condition labels only - and SLIC 0, the cleanup the report
+applies with its frozen persistence scale.
 The only change is the feature bank: the unchanged 43 flaca.pixel_
 features plus 16 channels of the frozen DINOv2 ViT-S/14, run on native
 518x518 tiles with 50 % overlap and edge-anchored tiles, projected by
 a deterministic PCA fitted on the tokens centred in the TRAIN strips
-only and streamed to a memmap (flaca.pixel_dino). No position features,
-no holdout pixel anywhere in the fit, no network (the weights are the
-pinned Apache-2.0 file, checked by sha256 in flaca.features).
+only and streamed to a memmap (flaca.pixel_dino). The saved model's
+PCA is fitted on both train strips; each validation fold gets its own
+PCA fitted on its own train strip and its own memmap, so the held-out
+strip's tokens never shape the features that fold is scored on. No
+position features, no holdout pixel anywhere in the fit, no network
+(the weights are the pinned Apache-2.0 file, checked by sha256 in
+flaca.features).
 
 Saves FLACA_MODELS_DIR/pixel-dino-v1/ (or --models): model.joblib plus
 spec.json (the 59 feature names, the frozen tiling parameters, the
@@ -67,6 +73,53 @@ def _combined_rows(feats, dino, idx):
         (np.ascontiguousarray(feats[y, x]), np.ascontiguousarray(dino[y, x])), axis=1))
 
 
+def fold_pca(tokens, tr_m):
+    """The fold's DINO PCA: fitted on the tokens centred in THIS fold's
+    train strip only (review E-17-1 F1 - the held-out strip's tokens
+    must not shape the features the fold is scored on). Returns
+    (mean, components, evr, n_tokens)."""
+    t_tr = pixel_dino.train_tokens(tokens, tr_m)
+    mean, comp, evr = pixel_dino.fit_pca(t_tr)
+    return mean, comp, evr, int(t_tr.shape[0])
+
+
+def cross_strip_fold(tokens, feats, rgb, tr_m, va_m, ycond, runs_dir, name):
+    """One cross-strip fold under the corrected E-9 protocol.
+
+    The DINO PCA is fitted on the fold's own train tokens only and
+    streamed to its own memmap (runs_dir/dino_<name>.mmap); the HGB is
+    fit on the fold's train rows and scored on the held-out strip only.
+    Returns the fold's metrics (fit_seconds, train_px, per_class,
+    train_tokens) plus the PCA it used (pca_mean, pca_comp, pca_evr) so
+    a test can verify the train-only fitting."""
+    tr_m = np.asarray(tr_m, bool)
+    va_m = np.asarray(va_m, bool)
+    h, w = feats.shape[:2]
+    yc = np.asarray(ycond).ravel()
+    mean, comp, evr, n_tok = fold_pca(tokens, tr_m)
+    dino_path = os.path.join(runs_dir, f"dino_{name}.mmap")
+    if not pixel_dino.compute_dino_channels(rgb, mean, comp, dino_path):
+        raise SystemExit("compute_dino_channels failed: torch or the weights went missing")
+    dino = pixel_dino.read_dino(dino_path, (h, w))
+    tr_idx = np.flatnonzero(tr_m.ravel())
+    va_idx = np.flatnonzero(va_m.ravel())
+    Xtr = _combined_rows(feats, dino, tr_idx)
+    ytr = yc[tr_m.ravel()]
+    nz = pixel_model.training_mask(ytr)
+    Xtr = np.ascontiguousarray(Xtr[nz])
+    ytr = ytr[nz]
+    sel = pixel_model.stratified_subsample(ytr, pixel_model.MAX_PX_PER_FIT)
+    tf = time.perf_counter()
+    clf = pixel_model.fit_model("hgb", Xtr[sel], ytr[sel])
+    fit_s = round(time.perf_counter() - tf, 2)
+    pred_all = np.zeros(h * w, np.int32)
+    pred_all[va_m.ravel()] = clf.predict(_combined_rows(feats, dino, va_idx))
+    iou = pixel_model.validation_iou(pred_all, yc, va_m,
+                                     classes=pixel_model.CONDITION_CLASSES)
+    return {"fit_seconds": fit_s, "train_px": int(sel.size), "per_class": iou,
+            "train_tokens": n_tok, "pca_mean": mean, "pca_comp": comp, "pca_evr": evr}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", required=True)
@@ -102,7 +155,8 @@ def main():
     feats = pixel_features.read_features(str(feat_path), (h, w))
     timing["features_seconds"] = round(time.perf_counter() - t0, 2)
 
-    # 2. the DINO tiles: tokens, train-only PCA, streamed 16 channels
+    # 2. the DINO tiles (the raw tokens are computed once; the PCA is
+    #    fitted per fold below and on all-TRAIN for the saved model)
     t0 = time.perf_counter()
     tokens = pixel_dino.tile_tokens(rgb)
     if tokens is None:
@@ -110,54 +164,53 @@ def main():
         raise SystemExit(f"tile_tokens unavailable ({st['reason']}); "
                          "the DINOv2 weights or torch are missing")
     timing["dino_tiles_seconds"] = round(time.perf_counter() - t0, 2)
+    n_tokens_total = sum(int(t.shape[0] * t.shape[1]) for t in tokens.values())
+    print(f"dino tiles {len(tokens)}; tokens {n_tokens_total}")
 
     left, right = pixel_model.train_strips(h, w, split)
-    train = left | right
-    t_tok = pixel_dino.train_tokens(tokens, train)
+    ycond = cond.ravel().astype(np.int32)
+    classes = pixel_model.CONDITION_CLASSES
+
+    # 3. cross-strip validation: HGB only, SLIC 0 only, both directions,
+    #    held-out-only IoU, and per-fold train-only DINO PCA (the frozen
+    #    ablation of item E-9's protocol, review E-17-1 F1)
     t0 = time.perf_counter()
+    results = {}
+    for name, tr_m, va_m in (("left_to_right", left, right), ("right_to_left", right, left)):
+        fold = cross_strip_fold(tokens, feats, rgb, tr_m, va_m, ycond, str(out), name)
+        iou = fold["per_class"]
+        results[name] = {
+            "fit_seconds": fold["fit_seconds"],
+            "train_px": fold["train_px"],
+            "per_class": {str(k): v for k, v in iou.items()},
+            "train_tokens": fold["train_tokens"],
+            "pca_evr_top3": [round(float(v), 4) for v in fold["pca_evr"][:3]],
+        }
+        print(f"hgb {name}: fit {fold['fit_seconds']} s; mIoU {iou['mIoU']:.4f} "
+              f"(" + ", ".join(f"c{c} {iou[c]:.3f}" for c in classes) + ")"
+              f"; fold PCA on {fold['train_tokens']} tokens "
+              f"(evr top3 {results[name]['pca_evr_top3']})")
+    timing["cross_strip_seconds"] = round(time.perf_counter() - t0, 2)
+    mean_miou = float(np.mean([results[n]["per_class"]["mIoU"]
+                               for n in ("left_to_right", "right_to_left")]))
+    print(f"cross-strip mean mIoU (SLIC 0, both directions, per-fold PCA): "
+          f"{mean_miou:.4f}")
+
+    # 4. the saved model's feature extractor: the all-TRAIN PCA (both
+    #    strips), fitted separately from the folds and never overwritten
+    #    by one
+    t0 = time.perf_counter()
+    t_tok = pixel_dino.train_tokens(tokens, left | right)
     pca_mean, pca_comp, pca_evr = pixel_dino.fit_pca(t_tok)
     dino_path = out / "dino.mmap"
     if not pixel_dino.compute_dino_channels(rgb, pca_mean, pca_comp, str(dino_path)):
         raise SystemExit("compute_dino_channels failed: torch or the weights went missing")
     dino = pixel_dino.read_dino(str(dino_path), (h, w))
     timing["dino_channels_seconds"] = round(time.perf_counter() - t0, 2)
-    n_tokens_total = sum(int(t.shape[0] * t.shape[1]) for t in tokens.values())
-    print(f"dino tiles {len(tokens)}; train tokens {t_tok.shape[0]} of {n_tokens_total}; "
-          f"PCA 16 comps (explained variance ratio top3 "
-          f"{[round(float(v), 4) for v in pca_evr[:3]]})")
+    print(f"all-train PCA: {t_tok.shape[0]} of {n_tokens_total} tokens "
+          f"(evr top3 {[round(float(v), 4) for v in pca_evr[:3]]})")
 
-    ycond = cond.ravel().astype(np.int32)
-    classes = pixel_model.CONDITION_CLASSES
-
-    # 3. cross-strip validation: HGB only, SLIC 0 only, both directions,
-    #    held-out-only IoU (the frozen ablation of item E-9's protocol)
-    t0 = time.perf_counter()
-    results = {}
-    for name, tr_m, va_m in (("left_to_right", left, right), ("right_to_left", right, left)):
-        tr_idx = np.flatnonzero(tr_m.ravel())
-        va_idx = np.flatnonzero(va_m.ravel())
-        Xtr = _combined_rows(feats, dino, tr_idx)
-        ytr = ycond[tr_m.ravel()]
-        nz = pixel_model.training_mask(ytr)
-        Xtr = np.ascontiguousarray(Xtr[nz])
-        ytr = ytr[nz]
-        sel = pixel_model.stratified_subsample(ytr, pixel_model.MAX_PX_PER_FIT)
-        tf = time.perf_counter()
-        clf = pixel_model.fit_model("hgb", Xtr[sel], ytr[sel])
-        fit_s = round(time.perf_counter() - tf, 2)
-        pred_all = np.zeros(h * w, np.int32)
-        pred_all[va_m.ravel()] = clf.predict(_combined_rows(feats, dino, va_idx))
-        iou = pixel_model.validation_iou(pred_all, ycond, va_m, classes=classes)
-        results[name] = {"fit_seconds": fit_s, "train_px": int(sel.size),
-                         "per_class": {str(k): v for k, v in iou.items()}}
-        print(f"hgb {name}: fit {fit_s} s; mIoU {iou['mIoU']:.4f} "
-              f"(" + ", ".join(f"c{c} {iou[c]:.3f}" for c in classes) + ")")
-    timing["cross_strip_seconds"] = round(time.perf_counter() - t0, 2)
-    mean_miou = float(np.mean([results[n]["per_class"]["mIoU"]
-                               for n in ("left_to_right", "right_to_left")]))
-    print(f"cross-strip mean mIoU (SLIC 0, both directions): {mean_miou:.4f}")
-
-    # 4. refit on both strips (the proportional 200k cap) and save
+    # 5. refit on both strips (the proportional 200k cap) and save
     both_idx = np.flatnonzero((left | right).ravel())
     Xboth = _combined_rows(feats, dino, both_idx)
     yboth = ycond[(left | right).ravel()]
@@ -193,7 +246,7 @@ def main():
     (models_dir / "spec.json").write_text(json.dumps(spec, indent=2))
     print(f"saved {models_dir / 'model.joblib'} ({os.path.getsize(models_dir / 'model.joblib') / 1e6:.1f} MB)")
 
-    # 5. full-frame prediction (row chunks) + preview
+    # 6. full-frame prediction (row chunks) + preview
     t0 = time.perf_counter()
     pred_full = pixel_dino.predict_rows(clf, feats, dino)
     timing["predict_seconds"] = round(time.perf_counter() - t0, 2)

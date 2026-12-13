@@ -22,17 +22,16 @@ from flaca import pixel_features, pixel_model as pm
 TILE = pd.TILE
 
 
-def _have_torch():
-    try:
-        import torch  # noqa: F401
-        return True
-    except ImportError:
-        return False
+def _have_model():
+    """torch AND timm AND a usable weights file: flaca.features.status
+    covers all three (flaca.features imports timm to run the model, so
+    torch alone is not enough - review E-17-1 F3)."""
+    return bool(features.status()["available"])
 
 
 NEEDS_MODEL = pytest.mark.skipif(
-    not _have_torch() or not os.path.exists(features.weights_path()),
-    reason="torch or the DINOv2 weights are not available here")
+    not _have_model(),
+    reason="torch, timm or the DINOv2 weights are not available here")
 
 # a photo-like image that needs 2 x 2 tiles: x origins [0, 122],
 # y origins [0, 42] (each axis edge-anchored to a 518 px tile)
@@ -72,8 +71,10 @@ def test_tile_origins_cover_every_pixel():
         for s in o:
             cov[s:s + TILE] = True
         assert cov.all(), (length, o)
-        # 50 % overlap: adjacent origins are at most half a tile apart
-        assert all(b - a <= TILE // 2 + TILE for a, b in zip(o, o[1:]))
+        # 50 % overlap: adjacent origins are at most one stride apart
+        # (interior steps are exactly STRIDE; only the final edge-anchored
+        # step is shorter) - a non-overlapping, tile-spaced tiling fails
+        assert all(0 < b - a <= pd.STRIDE for a, b in zip(o, o[1:]))
 
 
 def test_tile_weight_grid_is_positive_centred_and_symmetric():

@@ -30,17 +30,16 @@ def _load_trainer():
 trainer = _load_trainer()
 
 
-def _have_torch():
-    try:
-        import torch  # noqa: F401
-        return True
-    except ImportError:
-        return False
+def _have_model():
+    """torch AND timm AND a usable weights file: flaca.features.status
+    covers all three (flaca.features imports timm to run the model, so
+    torch alone is not enough - review E-17-1 F3)."""
+    return bool(features.status()["available"])
 
 
 NEEDS_MODEL = pytest.mark.skipif(
-    not _have_torch() or not os.path.exists(features.weights_path()),
-    reason="torch or the DINOv2 weights are not available here")
+    not _have_model(),
+    reason="torch, timm or the DINOv2 weights are not available here")
 
 
 def test_display_size_keeps_the_longest_edge_at_1600():
@@ -181,3 +180,74 @@ def test_trainer_end_to_end_on_a_synthetic_photo(tmp_path, monkeypatch, capsys):
     assert pred.shape == (h, w)
     total = sum(m["prediction_shares_pct"].values())
     assert 99.0 < total <= 100.0
+
+
+@NEEDS_MODEL
+def test_cross_strip_folds_fit_their_own_train_only_pca(tmp_path):
+    """Review E-17-1 F1: each fold's DINO PCA must be fitted
+    exclusively on that fold's train tokens. A PCA shared between the
+    folds (or fit on both strips) would let the held-out strip shape
+    the features the fold is scored on, so the cross-strip proxy would
+    overstate the held-out performance."""
+    rng = np.random.default_rng(7)
+    rgb = np.empty((518, 518, 3), np.float32)
+    rgb[:, :259] = (190, 70, 60) + 6 * rng.normal(size=(518, 259, 3))
+    rgb[:, 259:] = (60, 70, 190) + 6 * rng.normal(size=(518, 259, 3))
+    rgb = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+    h, w = rgb.shape[:2]
+
+    # two train strips with a gap between, like the benchmark
+    tr_left = np.zeros((h, w), bool)
+    tr_left[:, 0:172] = True
+    tr_right = np.zeros((h, w), bool)
+    tr_right[:, 345:518] = True
+
+    # four learnable classes on every strip: the quadrants of
+    # (blueness, luminance) against the strip's own medians
+    r = rgb[..., 0].astype(np.float64)
+    b = rgb[..., 2].astype(np.float64)
+    br, lum = b - r, rgb.astype(np.float64).mean(axis=2)
+    ycond = np.zeros((h, w), np.uint8)
+    for strip in (tr_left, tr_right):
+        mb, ml = np.median(br[strip]), np.median(lum[strip])
+        ycond[strip & (br >= mb) & (lum >= ml)] = 1
+        ycond[strip & (br >= mb) & (lum < ml)] = 2
+        ycond[strip & (br < mb) & (lum >= ml)] = 3
+        ycond[strip & (br < mb) & (lum < ml)] = 4
+        for c in (1, 2, 3, 4):
+            assert (ycond[strip] == c).sum() > 1000   # every class is present
+
+    features.reset()
+    tokens = pd.tile_tokens(rgb)
+    features.reset()
+    assert tokens is not None
+
+    # the PCA each fold must use: its own train tokens only
+    t_l = pd.train_tokens(tokens, tr_left)
+    m_l, c_l, _ = pd.fit_pca(t_l)
+    t_r = pd.train_tokens(tokens, tr_right)
+    m_r, c_r, _ = pd.fit_pca(t_r)
+
+    feats = np.zeros((h, w, pixel_features.N_FEATURES), np.float32)
+    fold_l = trainer.cross_strip_fold(tokens, feats, rgb, tr_left, tr_right,
+                                      ycond, str(tmp_path), "left_to_right")
+    fold_r = trainer.cross_strip_fold(tokens, feats, rgb, tr_right, tr_left,
+                                      ycond, str(tmp_path), "right_to_left")
+    assert fold_l["train_tokens"] == t_l.shape[0]
+    assert np.array_equal(fold_l["pca_mean"], m_l)
+    assert np.array_equal(fold_l["pca_comp"], c_l)
+    assert fold_r["train_tokens"] == t_r.shape[0]
+    assert np.array_equal(fold_r["pca_mean"], m_r)
+    assert np.array_equal(fold_r["pca_comp"], c_r)
+    assert set(fold_l["per_class"]) == {1, 2, 3, 4, "mIoU"}
+    assert set(fold_r["per_class"]) == {1, 2, 3, 4, "mIoU"}
+
+    # ...and NOT the PCA of both strips (what a shared, leaky
+    # implementation would use): the halves are different colours, so
+    # the shared mean sits between the two fold means
+    m_b, _, _ = pd.fit_pca(np.concatenate((t_l, t_r)))
+    assert float(np.linalg.norm(m_b - m_l)) > 0.5
+    assert float(np.linalg.norm(m_b - m_r)) > 0.5
+    assert not np.array_equal(fold_l["pca_mean"], m_b)
+    assert not np.array_equal(fold_r["pca_mean"], m_b)
+    features.reset()
