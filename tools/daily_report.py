@@ -52,8 +52,8 @@ import cv2  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import (condition, painted_shapes, pixel_features, pixel_model,  # noqa: E402
-                   scene, topology, tomato_colour)
+from flaca import (condition, painted_shapes, pixel_dino, pixel_features,  # noqa: E402
+                   pixel_model, scene, topology, tomato_colour)
 from flaca.io import load_picture, resize_rgb  # noqa: E402
 
 DISPLAY_PX = 1600
@@ -205,6 +205,52 @@ def cleaned_condition_labels(clf, feats):
     return labels, proba, classes
 
 
+def dino_condition_labels(rgb, model=None, feats=None):
+    """The tiled-DINOv2 condition labels (item E-17): the 59-feature
+    model (the unchanged 43 flaca.pixel_features plus 16 streamed
+    PCA channels, flaca.pixel_dino) predicted full-frame and cleaned
+    with the SAME frozen persistence scale as the default learned
+    condition (topology.TAU_CONDITION).
+
+    model: a loaded (classifier, spec) from pixel_dino.dino_load();
+    loaded here when None. feats: a shared (h, w, 43) feature stack,
+    computed in a temp memmap when None and reused by the colour layer.
+    The 16 dino channels are streamed to a temp memmap from the spec's
+    train-only PCA (the 384-channel frame is never materialized).
+
+    Returns (labels uint8 grid, proba (h, w, C) float32, classes, spec),
+    or None when the model is absent/stale, or the 16 channels cannot
+    be computed (no torch/weights, or the photo is shorter than one
+    518 px tile on an axis): the caller then uses the default condition
+    layer, keeping the unflagged report byte-identical.
+    """
+    if model is None:
+        model = pixel_dino.dino_load()
+    if model is None:
+        return None
+    clf, dspec = model
+    if feats is None:
+        with tempfile.TemporaryDirectory(prefix="flaca_pixel_") as td:
+            feat_path = os.path.join(td, "features.mmap")
+            pixel_features.write_features_mmap(rgb, feat_path)
+            feats = pixel_features.read_features(feat_path, rgb.shape[:2])
+    h, w = rgb.shape[:2]
+    if h < pixel_dino.TILE or w < pixel_dino.TILE:
+        return None
+    d = dspec["dino"]
+    pca_mean = np.asarray(d["pca_mean"], np.float64)
+    pca_comp = np.asarray(d["pca_components"], np.float64)
+    with tempfile.TemporaryDirectory(prefix="flaca_dino_") as td:
+        dino_path = os.path.join(td, "dino.mmap")
+        if pixel_dino.compute_dino_channels(rgb, pca_mean, pca_comp, dino_path) is None:
+            return None
+        dino_stack = pixel_dino.read_dino(dino_path, (h, w))
+        proba = pixel_dino.predict_proba_rows(clf, feats, dino_stack, clf.classes_)
+    classes = [int(c) for c in clf.classes_]
+    labels = topology.clean_layer(proba, classes, topology.TAU_CONDITION).astype(np.uint8)
+    return labels, proba, classes, dspec
+
+
 def learned_condition_render(rgb, cond_lab, dh, dw):
     """The 03_condition.png tint and the per-class frame shares of a
     learned (or persistence-cleaned) condition grid: the contract's four
@@ -296,6 +342,21 @@ def main():
                          "condition's intact paint; without the "
                          "model files this falls back to the "
                          "default colour layer")
+    ap.add_argument("--dino-condition", action="store_true",
+                    help="opt-in (item E-17): the tiled-DINOv2 "
+                         "condition model (FLACA_MODELS_DIR/ "
+                         "pixel-dino-v1, 43 pixel features + 16 "
+                         "streamed PCA channels) with the same "
+                         "frozen persistence cleanup as the default "
+                         "learned condition; the existing "
+                         "pixel-colour-v1 palette is applied only "
+                         "after the adopted dino condition. Without "
+                         "the model files, or when the 16 channels "
+                         "cannot be computed (no torch/weights, or "
+                         "the photo is shorter than one 518 px "
+                         "tile), this falls back to the default "
+                         "condition layer and the unflagged report "
+                         "stays byte-identical")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -367,38 +428,77 @@ def main():
     cond_res = None
     cond_lab, lspec = None, None
     cond_proba = None
+    cond_classes = None
+    cond_is_dino = False
+    cond_part = "engine"
     topo_components = None
     # each layer decides independently from its own model files:
     # present, compatible and loadable -> learned + cleanup; absent,
     # stale or corrupt -> the engine (or the --engine-* switch). Each
     # model is loaded at most once here and reused below (review
-    # E-11-1 F2).
+    # E-11-1 F2). The opt-in --dino-condition (item E-17) takes
+    # precedence over the default learned condition: the tiled-DINOv2
+    # 59-feature model with the same frozen cleanup; if its 16 channels
+    # cannot be computed it falls back to the next layer, so the
+    # unflagged report stays byte-identical.
     cond_loaded = None if args.engine_condition else pixel_model.load()
-    use_learned_cond = cond_loaded is not None
+    dino_loaded = None
+    if args.dino_condition and not args.engine_condition:
+        dino_loaded = pixel_dino.dino_load()
+        if dino_loaded is None:
+            print(f"dino-condition: FLACA_MODELS_DIR/{pixel_dino.DINO_VERSION} "
+                  "is absent or stale - using the default condition layer",
+                  file=sys.stderr)
     colour_cmf = None if args.engine_colour else pixel_model.colour_load()
     feats = None
     td = None
-    if use_learned_cond or colour_cmf is not None:
+    if cond_loaded is not None or dino_loaded is not None or colour_cmf is not None:
         td = tempfile.TemporaryDirectory(prefix="flaca_pixel_")
         feat_path = os.path.join(td.name, "features.mmap")
         pixel_features.write_features_mmap(rgb, feat_path)
         feats = pixel_features.read_features(feat_path, rgb.shape[:2])
     try:
-        if use_learned_cond:
+        dino_res = None
+        if dino_loaded is not None:
+            dino_res = dino_condition_labels(rgb, model=dino_loaded, feats=feats)
+            if dino_res is None:
+                print("dino-condition: the 16 tiled channels could not be "
+                      "computed (torch/weights missing, or the photo is "
+                      "shorter than one 518 px tile) - using the default "
+                      "condition layer", file=sys.stderr)
+        if dino_res is not None:
+            cond_lab, cond_proba, cond_classes, lspec = dino_res
+            cond_is_dino = True
+            cond_part = (f"pixel-dino-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']}, "
+                         f"+16 tiled DINOv2 channels) + cleanup tau {topology.TAU_CONDITION:g}")
+        elif cond_loaded is not None:
             clf_c, lspec = cond_loaded
             cond_lab, cond_proba, cond_classes = cleaned_condition_labels(clf_c, feats)
+            cond_part = (f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']}) "
+                         f"+ cleanup tau {topology.TAU_CONDITION:g}")
+        if cond_lab is not None:
             cond_argmax = np.array(cond_classes, np.int32)[cond_proba.argmax(axis=-1)]
             topo_components = {"condition": [topology.per_class_components(cond_argmax),
                                               topology.per_class_components(cond_lab)]}
             tint, cond_shares = learned_condition_render(rgb, cond_lab, dh, dw)
+            if cond_is_dino:
+                cond_title = (f"Condition (tiled DINOv2 pixel model, {lspec['algorithm']}, "
+                              f"SLIC {lspec['slic_size']} + persistence cleanup tau "
+                              f"{topology.TAU_CONDITION:g}): % of the frame")
+                cond_model = (f"tiled DINOv2 pixel model {lspec['algorithm']}/SLIC "
+                              f"{lspec['slic_size']} (59 features) + persistence cleanup "
+                              f"(tau {topology.TAU_CONDITION:g})")
+            else:
+                cond_title = (f"Condition (learned pixel model, {lspec['algorithm']}, "
+                              f"SLIC {lspec['slic_size']} "
+                              f"+ persistence cleanup tau {topology.TAU_CONDITION:g}): % of the frame")
+                cond_model = (f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']} "
+                              f"+ persistence cleanup (tau {topology.TAU_CONDITION:g})")
             save_map(out / "03_condition.png", tint,
                      [(f"{pixel_model.CONTRACT_NAMES[c]} {cond_shares[pixel_model.CONTRACT_NAMES[c]]:.1f} %",
                        pixel_model.CONTRACT_COLORS[c]) for c in pixel_model.CONDITION_CLASSES],
-                     f"Condition (learned pixel model, {lspec['algorithm']}, SLIC {lspec['slic_size']} "
-                     f"+ persistence cleanup tau {topology.TAU_CONDITION:g}): % of the frame")
-            metrics["condition"] = {"model": f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']} "
-                                             f"+ persistence cleanup (tau {topology.TAU_CONDITION:g})",
-                                    "percent": cond_shares}
+                     cond_title)
+            metrics["condition"] = {"model": cond_model, "percent": cond_shares}
             metrics["condition_regions"] = []
         else:
             cond_res = condition_map(rgb, res)
@@ -523,8 +623,6 @@ def main():
             if "colour" in topo_components:
                 metrics["topology"]["tau_colour"] = topology.TAU_COLOUR
         label_shares = _label_shares(cond_lab, colour_lab)
-        cond_part = (f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']}) "
-                     f"+ cleanup tau {topology.TAU_CONDITION:g}" if lspec else "engine")
         parts = [cond_part]
         if colour_model_str:
             parts.append(colour_model_str)
@@ -632,7 +730,19 @@ def main():
     pdf.heading(f"Daily report · {time.strftime('%Y-%m-%d')}")
     pdf.para(f"Photo: {metrics['image']} ({W} x {H} px). Engine: {metrics['engine']}. "
              f"Run time {metrics['seconds_total']} s, peak memory {metrics['peak_memory_mb']:.0f} MB.")
-    if lspec:
+    if cond_is_dino:
+        cond_sentence = (f"The condition map (03, labels/condition.png) is the tiled-DINOv2 "
+                         f"pixel model (flaca.pixel_dino, {lspec['algorithm']}, SLIC majority vote "
+                         f"at size {lspec['slic_size']}, item E-17): the unchanged 43 shadow-"
+                         f"corrected CIELab, multi-scale filter and LBP texture features plus 16 "
+                         f"channels of a frozen ViT-S/14 run on native 518x518 tiles (50 % "
+                         f"overlap, edge-anchored), projected by a PCA fitted on the train "
+                         f"strips' token centres only. Its full-frame probabilities are cleaned "
+                         f"with the same frozen persistence scale (flaca.topology, tau "
+                         f"{topology.TAU_CONDITION:g}); without the model files, or when the 16 "
+                         f"channels cannot be computed, the default condition layer takes over. "
+                         f"Class 4 marks the stucco-lost zones (not mural).")
+    elif lspec:
         cond_sentence = (f"The condition map (03, labels/condition.png) is a learned per-pixel model "
                          f"(flaca.pixel_model, {lspec['algorithm']}, SLIC majority vote at size "
                          f"{lspec['slic_size']}): 43 shadow-corrected CIELab, multi-scale filter and "
