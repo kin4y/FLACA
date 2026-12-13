@@ -188,7 +188,11 @@ def fit_and_validate(oof, tr_idx_left, tr_idx_right, ycond, n_frame):
         meta_v = cf.fit_meta(oof[fit_idx][nzf], yf[nzf])
         pred = np.zeros(n_frame, np.int32)
         pv = meta_v.predict_proba(oof[va_idx])
-        pred[va_idx] = np.array(cf.META_CLASSES, np.int32)[np.argmax(pv, axis=1)]
+        # the proba columns are ordered by THIS meta's own class order:
+        # a fitting strip that lacks a class (e.g. [1, 3, 4]) would
+        # mislabel the remaining columns through the fixed
+        # META_CLASSES, corrupting the recorded proxy (review E-20-1 F3)
+        pred[va_idx] = np.asarray(meta_v.classes_, np.int32)[np.argmax(pv, axis=1)]
         # validation_iou takes a BOOL mask (its astype(bool) on an index
         # array would select every nonzero flat index, not the strip)
         va_m = np.zeros(n_frame, bool)

@@ -180,6 +180,50 @@ def test_fit_and_validate_nested_folds_fit_one_strip_only(tmp_path):
             assert not np.array_equal(m_left.coef_, m_right.coef_)
 
 
+def test_nested_proxy_maps_proba_columns_through_the_fitted_classes():
+    """review E-20-1 F3: the nested proxy's predict_proba columns are
+    ordered by the FITTED per-direction meta's own class order. A
+    fitting strip that lacks a middle condition class (classes_
+    [1, 3, 4]) must not have its remaining columns relabelled through
+    the fixed META_CLASSES, or the recorded proxy is wrong."""
+    h, w = 6, 20
+    n_frame = h * w
+    rng = np.random.default_rng(13)
+    oof = rng.random((n_frame, cf.N_CHANNELS)).astype(np.float32)
+    left, right, ycond = _synthetic_strips(h, w)
+    li = np.flatnonzero(left.ravel())
+    ri = np.flatnonzero(right.ravel())
+    # the LEFT strip (the fitting strip of left_to_right) sees only
+    # classes 1, 3, 4: the fitted meta's classes_ becomes [1, 3, 4]
+    yc = ycond.ravel().copy()
+    yc[li] = np.tile([1, 3, 4], li.size // 3)
+    assert set(np.unique(yc[li])) == {1, 3, 4}
+    assert set(np.unique(yc[ri])) == {1, 2, 3, 4}
+    _, nested = trainer.fit_and_validate(oof, li, ri, yc, n_frame)
+
+    # by hand: fit on the left OOF rows only, score the right strip,
+    # and map the argmax column through the FITTED meta's own classes_
+    nzf = pm.training_mask(yc[li])
+    m = cf.fit_meta(oof[li][nzf], yc[li][nzf])
+    assert list(m.classes_) == [1, 3, 4]
+    pv = m.predict_proba(oof[ri])
+    assert pv.shape == (ri.size, 3)
+    pred = np.zeros(n_frame, np.int32)
+    pred[ri] = np.asarray(m.classes_, np.int32)[np.argmax(pv, axis=1)]
+    va_m = np.zeros(n_frame, bool)
+    va_m[ri] = True
+    want = pm.validation_iou(pred, yc, va_m, classes=pm.CONDITION_CLASSES)
+    for k, v in want.items():
+        assert nested["left_to_right"][k] == pytest.approx(v, abs=1e-12), k
+
+    # the buggy fixed-META_CLASSES mapping gives a DIFFERENT table (the
+    # test is not vacuous: the mislabelling is detectable on this data)
+    pred_bad = np.zeros(n_frame, np.int32)
+    pred_bad[ri] = np.array(cf.META_CLASSES, np.int32)[np.argmax(pv, axis=1)]
+    bad = pm.validation_iou(pred_bad, yc, va_m, classes=pm.CONDITION_CLASSES)
+    assert bad["mIoU"] != pytest.approx(want["mIoU"], abs=1e-12)
+
+
 def _save_train_dir(directory, h, w, photo):
     """Two train strips with a gap: left (x 0-89) and right (x 240-329).
 
