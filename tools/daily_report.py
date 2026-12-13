@@ -4,23 +4,28 @@
 
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
-  02_colors.png      the color classes (FLACA's k-means) as a map with a
-                     legend; with --learned-colour and the model files
-                     present (FLACA_MODELS_DIR/pixel-colour-v1), the
-                     learned palette (item E-10, off by default until it
-                     beats the baseline on the holdout score)
-  03_condition.png   the condition map: paint loss per band
-                     (flaca.condition); with --learned-condition and the
-                     model files present (FLACA_MODELS_DIR/pixel-v1), the
-                     learned pixel model (item E-9, off by default until
-                     its fragmentation and run-time gates are met)
+  02_colors.png      the color classes as a map with a legend; the
+                     learned palette (FLACA_MODELS_DIR/
+                     pixel-colour-v1, item E-10) by default (items
+                     E-11/E-13) when its files are present - persistence-
+                     cleaned, 0 off the cleaned condition's intact paint -
+                     else the scene-aware engine classes; --engine-colour
+                     forces the engine
+  03_condition.png   the condition map; the learned pixel model
+                     (FLACA_MODELS_DIR/pixel-v1, item E-9) by default
+                     (items E-11/E-13) when its files are present -
+                     full-frame probabilities cleaned with the frozen
+                     persistence scales (flaca.topology) - else the
+                     paint-loss-per-band engine (flaca.condition);
+                     --engine-condition forces the engine
   04_shapes.png      the painted shapes (bands, scallops, figures, stucco-lost
                      edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   labels/            the scorer's contract maps (condition.png, colour.png),
-                     at the 01_original.jpg size. colour.png: the learned
-                     palette's ids 1..5 on the adopted condition result's
-                     intact paint, 0 elsewhere, when --learned-colour is on
+                     at the 01_original.jpg size. colour.png: palette ids
+                     1..5 on the adopted condition result's intact paint,
+                     0 elsewhere (learned palette by default, items
+                     E-10/E-11/E-13)
   report.pdf         all of it in FLACA's report style, with the shares per class
   metrics.json       shares per class, run time, peak memory
 
@@ -47,7 +52,7 @@ import cv2  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
-from flaca import condition, painted_shapes, pixel_features, pixel_model, scene  # noqa: E402
+from flaca import condition, painted_shapes, pixel_features, pixel_model, scene, topology  # noqa: E402
 from flaca.io import load_picture, resize_rgb  # noqa: E402
 
 DISPLAY_PX = 1600
@@ -155,18 +160,23 @@ def contract_labels(scene_res, cond_res):
     return cond, colour, _label_shares(cond, colour)
 
 
-def learned_condition_labels(rgb, feats=None):
+def learned_condition_labels(rgb, model=None, feats=None):
     """The learned pixel model's condition labels (the contract's
-    condition.png, ids 1-4), or None when the model is not present: the
-    flaca.condition engine below takes over (the item's fallback).
+    condition.png, ids 1-4), or None when the model is not present, is
+    stale or cannot be read: the flaca.condition engine below takes over
+    (the item's automatic fallback).
 
+    model: a loaded (classifier, spec) pair from pixel_model.load();
+    loaded here when None, so the report's default path loads the
+    classifier once and reuses it (review E-11-1 F2).
     The 43 per-pixel features are written to a memmap in a temp dir and
     predicted in row chunks, so the working set stays small (item E-9).
     feats: a precomputed (h, w, F) feature stack, shared with the colour
     layer (item E-10); computed in a temp memmap when None.
     Returns (labels uint8 grid, spec).
     """
-    model = pixel_model.load()
+    if model is None:
+        model = pixel_model.load()
     if model is None:
         return None
     clf, spec = model
@@ -180,6 +190,33 @@ def learned_condition_labels(rgb, feats=None):
     if size:
         labels = pixel_model.slic_cleanup(labels, rgb, size)
     return labels.astype(np.uint8), spec
+
+
+def cleaned_condition_labels(clf, feats):
+    """The learned condition grid with the frozen persistence cleanup
+    (item E-13): the full-frame class probabilities (row-chunked) are
+    cleaned at topology.TAU_CONDITION, so a pixel whose class was pruned
+    is reassigned to the best surviving class instead of vanishing.
+    Returns (labels uint8 grid, proba (h, w, C) float32, classes)."""
+    proba = pixel_model.predict_proba_rows(clf, feats, clf.classes_)
+    classes = [int(c) for c in clf.classes_]
+    labels = topology.clean_layer(proba, classes, topology.TAU_CONDITION).astype(np.uint8)
+    return labels, proba, classes
+
+
+def learned_condition_render(rgb, cond_lab, dh, dw):
+    """The 03_condition.png tint and the per-class frame shares of a
+    learned (or persistence-cleaned) condition grid: the contract's four
+    colours over the photo at 45/55, the shares as % of the frame."""
+    tint = rgb.astype(np.float32).copy()
+    for c in pixel_model.CONDITION_CLASSES:
+        m = cond_lab == c
+        if m.any():
+            tint[m] = 0.45 * rgb[m] + 0.55 * np.array(pixel_model.CONTRACT_COLORS[c], np.float32)
+    total = dh * dw
+    shares = {pixel_model.CONTRACT_NAMES[c]: round(float((cond_lab == c).sum()) / total * 100.0, 2)
+              for c in pixel_model.CONDITION_CLASSES}
+    return tint.astype(np.uint8), shares
 
 
 def learned_colour_labels(clf, feats, intact, rgb, slic_size):
@@ -199,20 +236,30 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--learned-condition", action="store_true",
-                    help="use the learned pixel condition model for 03 and "
-                         "labels/condition.png when its files are present "
-                         "(FLACA_MODELS_DIR/pixel-v1, item E-9). Off by "
-                         "default: the model's scored run still misses the "
-                         "fragmentation (<2.013) and run-time (<600 s) "
-                         "gates, so the flaca.condition engine stays the "
-                         "default until they pass.")
+                    help="accepted for compatibility: the learned pixel "
+                         "condition model (FLACA_MODELS_DIR/pixel-v1) "
+                         "plus the frozen persistence cleanup (item "
+                         "E-13) are already the default when its files "
+                         "are present (items E-9/E-11). Use "
+                         "--engine-condition to force the "
+                         "flaca.condition engine.")
     ap.add_argument("--learned-colour", action="store_true",
-                    help="use the learned pixel colour model for 02 and "
-                         "labels/colour.png when its files are present "
-                         "(FLACA_MODELS_DIR/pixel-colour-v1, item E-10): "
-                         "palette ids 1..5 on the adopted condition map's "
-                         "intact paint only, 0 elsewhere. Off by default "
-                         "until its scored run beats the baseline.")
+                    help="accepted for compatibility: the learned pixel "
+                         "colour model (FLACA_MODELS_DIR/ "
+                         "pixel-colour-v1) is already the default when "
+                         "its files are present (items E-10/E-11). Use "
+                         "--engine-colour to force the scene-aware "
+                         "engine classes.")
+    ap.add_argument("--engine-condition", action="store_true",
+                    help="ablation switch (item E-11): force the "
+                         "flaca.condition engine for 03 and "
+                         "labels/condition.png even when the learned "
+                         "pixel-v1 model files are present")
+    ap.add_argument("--engine-colour", action="store_true",
+                    help="ablation switch (item E-11): force the "
+                         "scene-aware colour classes for 02 and "
+                         "labels/colour.png even when the learned "
+                         "pixel-colour-v1 model files are present")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -267,43 +314,54 @@ def main():
     save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
              f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted in the paint percentages")
 
-    # 03 condition: the learned pixel model only when explicitly switched
-    # on (--learned-condition) and its files are present
-    # (FLACA_MODELS_DIR/pixel-v1, item E-9), else the paint-loss-per-band
-    # engine (flaca.condition), reusing the scene step. The learned model's
-    # scored run beats the engine on mIoU (0.729 vs 0.401) but misses the
-    # fragmentation (<2.013) gate, so it stays an experiment off by
-    # default. The 43-feature stack is computed once here and shared with
-    # the colour layer (item E-10) when either learned model is active.
+    # 03 condition + labels: the learned pixel model by default (items
+    # E-9/E-11, the planner-authorized flip of the validated 0.729
+    # holdout run) when its files are present (FLACA_MODELS_DIR/pixel-
+    # v1), with the full-frame probabilities cleaned at the frozen
+    # persistence scales (flaca.topology, item E-13); --engine-
+    # condition forces the paint-loss-per-band engine (flaca.condition),
+    # reusing the scene step. Any absent, stale or unreadable model or
+    # feature spec falls back to the engine. The colour layer
+    # (FLACA_MODELS_DIR/pixel-colour-v1) is adopted the same way; with
+    # BOTH models present its full-frame UNZEROED probabilities are
+    # cleaned too, and colour 0 is applied only after the cleaned
+    # condition mask is final (item E-13). The 43-feature stack is
+    # computed once and shared.
     t0 = time.perf_counter()
     cond_res = None
     cond_lab, lspec = None, None
-    colour_cmf = pixel_model.colour_load() if args.learned_colour else None
-    cond_will_run = args.learned_condition and pixel_model.status().get("available")
+    cond_proba = None
+    topo_components = None
+    # each layer decides independently from its own model files:
+    # present, compatible and loadable -> learned + cleanup; absent,
+    # stale or corrupt -> the engine (or the --engine-* switch). Each
+    # model is loaded at most once here and reused below (review
+    # E-11-1 F2).
+    cond_loaded = None if args.engine_condition else pixel_model.load()
+    use_learned_cond = cond_loaded is not None
+    colour_cmf = None if args.engine_colour else pixel_model.colour_load()
     feats = None
     td = None
-    if cond_will_run or colour_cmf is not None:
+    if use_learned_cond or colour_cmf is not None:
         td = tempfile.TemporaryDirectory(prefix="flaca_pixel_")
         feat_path = os.path.join(td.name, "features.mmap")
         pixel_features.write_features_mmap(rgb, feat_path)
         feats = pixel_features.read_features(feat_path, rgb.shape[:2])
     try:
-        learned = learned_condition_labels(rgb, feats) if args.learned_condition else None
-        if learned is not None:
-            cond_lab, lspec = learned
-            tint = rgb.astype(np.float32).copy()
-            for c in pixel_model.CONDITION_CLASSES:
-                m = cond_lab == c
-                if m.any():
-                    tint[m] = 0.45 * rgb[m] + 0.55 * np.array(pixel_model.CONTRACT_COLORS[c], np.float32)
-            total = dh * dw
-            cond_shares = {pixel_model.CONTRACT_NAMES[c]: round(float((cond_lab == c).sum()) / total * 100.0, 2)
-                           for c in pixel_model.CONDITION_CLASSES}
-            save_map(out / "03_condition.png", tint.astype(np.uint8),
+        if use_learned_cond:
+            clf_c, lspec = cond_loaded
+            cond_lab, cond_proba, cond_classes = cleaned_condition_labels(clf_c, feats)
+            cond_argmax = np.array(cond_classes, np.int32)[cond_proba.argmax(axis=-1)]
+            topo_components = {"condition": [topology.per_class_components(cond_argmax),
+                                              topology.per_class_components(cond_lab)]}
+            tint, cond_shares = learned_condition_render(rgb, cond_lab, dh, dw)
+            save_map(out / "03_condition.png", tint,
                      [(f"{pixel_model.CONTRACT_NAMES[c]} {cond_shares[pixel_model.CONTRACT_NAMES[c]]:.1f} %",
                        pixel_model.CONTRACT_COLORS[c]) for c in pixel_model.CONDITION_CLASSES],
-                     f"Condition (learned pixel model, {lspec['algorithm']}, SLIC {lspec['slic_size']}): % of the frame")
-            metrics["condition"] = {"model": f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']}",
+                     f"Condition (learned pixel model, {lspec['algorithm']}, SLIC {lspec['slic_size']} "
+                     f"+ persistence cleanup tau {topology.TAU_CONDITION:g}): % of the frame")
+            metrics["condition"] = {"model": f"pixel model {lspec['algorithm']}/SLIC {lspec['slic_size']} "
+                                             f"+ persistence cleanup (tau {topology.TAU_CONDITION:g})",
                                     "percent": cond_shares}
             metrics["condition_regions"] = []
         else:
@@ -329,28 +387,62 @@ def main():
         metrics["condition_seconds"] = round(time.perf_counter() - t0, 2)
 
         # labels: the scorer's contract maps (labels/condition.png,
-        # labels/colour.png). condition.png is the learned model's grid
-        # when it is present (the same grid as 03), else the engine's
-        # mapping. colour.png (item E-10): the learned palette's ids 1..5
-        # on the adopted condition output's intact (1) pixels, 0
-        # elsewhere, when --learned-colour is on; else one id per scene
-        # class on the intact pixels
+        # labels/colour.png). condition.png is the cleaned learned grid
+        # when the condition model ran (the same grid as 03), else the
+        # engine's mapping. colour.png: with both models present, the
+        # cleaned unzeroed learned palette, 0 off the cleaned
+        # condition's intact paint (item E-13); with only the colour
+        # model, the learned palette on the adopted condition's intact
+        # pixels (item E-10); else one id per scene class on the intact
+        # pixels
         t0 = time.perf_counter()
         adopted = cond_lab if cond_lab is not None else contract_condition_grid(res, cond_res)
         if cond_lab is None:
             cond_lab = adopted
         colour_model_str = None
-        if colour_cmf is not None and feats is not None:
-            clf_c, cspec = colour_cmf
-            colour_lab = learned_colour_labels(clf_c, feats, adopted == 1, rgb,
+        if cond_proba is not None and colour_cmf is not None:
+            # both models present: item E-13's contract. The colour
+            # layer cleans its UNZEROED full-frame probabilities, so a
+            # filled condition hole (a newly intact pixel) carries the
+            # model's own colour; the raw-argmax fallback keeps a
+            # palette id where no cleaned class survives (review
+            # E-12-1 F1: intact paint may never come out 0). The
+            # not-paint mask is applied only now, after the cleaned
+            # condition mask is final.
+            clf_k, cspec = colour_cmf
+            colour_proba = pixel_model.predict_proba_rows(clf_k, feats, clf_k.classes_)
+            colour_full = topology.clean_layer(colour_proba,
+                                               [int(c) for c in clf_k.classes_],
+                                               topology.TAU_COLOUR,
+                                               unknown="argmax").astype(np.uint8)
+            colour_lab = np.where(cond_lab == 1, colour_full, 0).astype(np.uint8)
+            col_argmax = np.array([int(c) for c in clf_k.classes_], np.int32)[
+                colour_proba.argmax(axis=-1)]
+            topo_components["colour"] = [topology.per_class_components(col_argmax),
+                                         topology.per_class_components(colour_full)]
+            colour_model_str = (f"pixel-colour-v1 ({cspec['algorithm']}, SLIC {cspec['slic_size']}) "
+                                f"+ cleanup tau {topology.TAU_COLOUR:g}")
+            metrics["colour_model"] = {"algorithm": cspec["algorithm"],
+                                       "slic_size": int(cspec.get("slic_size", 0)),
+                                       "cleanup_tau": topology.TAU_COLOUR}
+        elif colour_cmf is not None and feats is not None:
+            clf_k, cspec = colour_cmf
+            colour_lab = learned_colour_labels(clf_k, feats, adopted == 1, rgb,
                                                int(cspec.get("slic_size", 0)))
             colour_model_str = f"pixel-colour-v1 ({cspec['algorithm']}, SLIC {cspec['slic_size']})"
             metrics["colour_model"] = {"algorithm": cspec["algorithm"],
                                        "slic_size": int(cspec.get("slic_size", 0))}
         else:
             colour_lab = contract_colour_grid(res, adopted == 1)
+        if topo_components is not None:
+            metrics["topology"] = {"tau_condition": topology.TAU_CONDITION,
+                                   "components": topo_components}
+            if "colour" in topo_components:
+                metrics["topology"]["tau_colour"] = topology.TAU_COLOUR
         label_shares = _label_shares(cond_lab, colour_lab)
-        parts = [f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']})" if lspec else "engine"]
+        cond_part = (f"pixel-v1 ({lspec['algorithm']}, SLIC {lspec['slic_size']}) "
+                     f"+ cleanup tau {topology.TAU_CONDITION:g}" if lspec else "engine")
+        parts = [cond_part]
         if colour_model_str:
             parts.append(colour_model_str)
         metrics["labels_model"] = " + ".join(parts)
@@ -441,20 +533,27 @@ def main():
                          f"(flaca.pixel_model, {lspec['algorithm']}, SLIC majority vote at size "
                          f"{lspec['slic_size']}): 43 shadow-corrected CIELab, multi-scale filter and "
                          f"LBP texture features per pixel, trained on the two benchmark train strips "
-                         f"with cross-strip validation; without the model files the flaca.condition "
-                         f"engine takes over. Class 4 marks the stucco-lost zones (not mural).")
+                         f"with cross-strip validation. Its full-frame probabilities are cleaned with "
+                         f"the frozen persistence scale (flaca.topology, tau {topology.TAU_CONDITION:g}, "
+                         f"chosen from the train masks before any holdout score); without the model "
+                         f"files the flaca.condition engine takes over. Class 4 marks the stucco-lost "
+                         f"zones (not mural).")
     else:
         cond_sentence = ("The condition map (flaca.condition) assigns every paint-region pixel to "
                          "intact / loss-to-plaster / dark patch / white deposit by nearest prototype in "
                          "shadow-corrected colour plus local texture; the stucco-lost zones count as loss.")
     if "colour_model" in metrics:
         cm = metrics["colour_model"]
+        cleaned = (f" Its full-frame probabilities are cleaned with the frozen persistence scale "
+                   f"(tau {cm['cleanup_tau']:g}), and not paint (0) is applied only where the "
+                   f"cleaned condition map is not intact."
+                   if "cleanup_tau" in cm else "")
         colour_sentence = (f"Color classes are the learned palette (flaca.pixel_model colour layer, "
                            f"{cm['algorithm']}, SLIC {cm['slic_size']}, item E-10): five pigment ids "
                            f"(1 darker blue, 2 lighter blue, 3 turquoise, 4 light brown, "
                            f"5 dark brown/red) predicted per pixel on the 43 feature bank, trained "
-                           f"only on intact paint with a paint colour in the two train strips. Ids "
-                           f"1-5 are written only where the adopted condition map calls the paint "
+                           f"only on intact paint with a paint colour in the two train strips.{cleaned} "
+                           f"Ids 1-5 are written only where the adopted condition map calls the paint "
                            f"intact; loss, stains and not-mural are not paint (0). 02_colors.png and "
                            f"labels/colour.png use this one consistent palette; the percentages are "
                            f"of the frame. The scene step (flaca.scene, {res.model}) still provides "
