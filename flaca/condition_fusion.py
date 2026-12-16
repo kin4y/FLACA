@@ -33,6 +33,15 @@ against the frozen meta recipe as well: a re-saved classifier trained
 with other hyperparameters does not load. A stale, incomplete or
 corrupt spec or model counts as absent, and the daily report falls
 back to the default condition layer instead of crashing.
+
+stain_fuse() (item E-26) is the stain-gated variant: it replaces only
+the stain/deposit channel of one four-class probability grid with the
+other grid's channel and renormalizes each row, keeping DINO's
+relative intact / loss / not-mural probabilities. It is a pure
+row-wise operation on already-computed probabilities - no training, no
+new model artifact, no spatial blur - and the daily report's
+--stain-fusion-condition applies it to the once-computed DINO and
+fused probabilities.
 """
 import hashlib
 import json
@@ -65,6 +74,13 @@ META_CLASS_WEIGHT = "balanced"
 META_MAX_ITER = 2000
 META_SOLVER = "lbfgs"
 META_L1_RATIO = 0.0
+
+# The condition contract's stain/deposit class and its probability
+# channel in the META_CLASSES order (item E-26): the one channel the
+# stain-gated fusion replaces.
+STAIN_CLASS = 3
+STAIN_CHANNEL = META_CLASSES.index(STAIN_CLASS)
+assert STAIN_CHANNEL == 2
 
 CHANNEL_NAMES = (tuple(f"pixel-v1 p{c}" for c in META_CLASSES)
                  + tuple(f"pixel-dino-v1 p{c}" for c in META_CLASSES))
@@ -158,6 +174,41 @@ def predict_proba_rows(meta, p1, p2, row_chunk=128):
         p = meta.predict_proba(X.reshape(-1, N_CHANNELS))
         out[r0:r1] = p.reshape(r1 - r0, w, -1)
     return out
+
+
+def stain_fuse(p_dino, p_fusion):
+    """Replace ONE probability channel - the stain/deposit class - of one
+    four-class grid with the other grid's channel, then renormalize every
+    row to sum to 1 (item E-26).
+
+    p_dino: (h, w, 4) float, the DINO base's class probabilities in
+    META_CLASSES order. Its intact / loss / not-mural channels are kept
+    everywhere; its stain channel is the one replaced.
+    p_fusion: (h, w, 4) float, the E-20 fused probabilities, whose stain
+    channel alone is taken - the learned stain residual the full fusion
+    demonstrated (0.617 holdout IoU) at a cost to the other classes
+    (loss 0.854 vs DINO's 0.916).
+
+    Every row of the result keeps p_dino's RELATIVE probabilities for
+    classes 1/2/4 - the three kept entries and the replaced one are all
+    divided by the same row sum, so the kept ratios p_i / p_j (i, j in
+    {1, 2, 4}) are unchanged - while its stain/deposit probability is
+    exactly p_fusion's. This changes one probability channel: no spatial
+    blur, no learned context, nothing refit.
+
+    Returns an (h, w, 4) float32 grid. An all-zero row stays all zero
+    (a valid probability row is never all zero, so this only guards
+    padded or masked inputs). Raises ValueError when the two grids are
+    not (h, w, 4) of the same shape."""
+    p_dino = np.asarray(p_dino, np.float32)
+    p_fusion = np.asarray(p_fusion, np.float32)
+    if (p_dino.shape != p_fusion.shape or p_dino.ndim != 3
+            or p_dino.shape[-1] != len(META_CLASSES)):
+        raise ValueError("both grids must be (h, w, 4) of the same shape")
+    out = p_dino.copy()
+    out[..., STAIN_CHANNEL] = p_fusion[..., STAIN_CHANNEL]
+    total = out.sum(axis=-1, keepdims=True)
+    return np.divide(out, total, out=out, where=total > 0)
 
 
 # --------------------------------------------------------------------------------------
