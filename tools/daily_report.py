@@ -5,27 +5,36 @@
 Writes, into --out:
   01_original.jpg    the photo, about 1600 px
   02_colors.png      the color classes as a map with a legend; the
-                     learned palette (FLACA_MODELS_DIR/
-                     pixel-colour-v1, item E-10) by default (items
-                     E-11/E-13) when its files are present - persistence-
-                     cleaned, 0 off the cleaned condition's intact paint -
-                     else the scene-aware engine classes; --engine-colour
-                     forces the engine
-  03_condition.png   the condition map; the learned pixel model
-                     (FLACA_MODELS_DIR/pixel-v1, item E-9) by default
-                     (items E-11/E-13) when its files are present -
-                     full-frame probabilities cleaned with the frozen
-                     persistence scales (flaca.topology) - else the
-                     paint-loss-per-band engine (flaca.condition);
-                     --engine-condition forces the engine
+                     learned multiscale-context palette
+                     (FLACA_MODELS_DIR/pixel-colour-context-v1, item
+                     E-18) by default (item E-25) when its files are
+                     present - persistence-cleaned, 0 off the cleaned
+                     condition's intact paint - else the legacy learned
+                     palette (FLACA_MODELS_DIR/pixel-colour-v1, item
+                     E-10) when its files are present (items E-11/E-13)
+                     - else the scene-aware engine classes;
+                     --learned-colour forces the legacy palette,
+                     --engine-colour the engine
+  03_condition.png   the condition map; the learned tiled-DINOv2 model
+                     (FLACA_MODELS_DIR/pixel-dino-v1, item E-17) by
+                     default (item E-25) when its files are present
+                     and its 16 channels can be computed - full-frame
+                     probabilities cleaned with the frozen persistence
+                     scales (flaca.topology) - else the legacy learned
+                     pixel model (FLACA_MODELS_DIR/pixel-v1, item E-9)
+                     when its files are present (items E-11/E-13) -
+                     else the paint-loss-per-band engine
+                     (flaca.condition); --learned-condition forces the
+                     legacy pixel model, --engine-condition the engine
   04_shapes.png      the painted shapes (bands, scallops, figures, stucco-lost
                      edges) outlined on the photo (flaca.painted_shapes)
   05_geometry.png    an illumination estimate (large-scale lightness); wall plane and exclusions come later
   labels/            the scorer's contract maps (condition.png, colour.png),
                      at the 01_original.jpg size. colour.png: palette ids
                      1..5 on the adopted condition result's intact paint,
-                     0 elsewhere (learned palette by default, items
-                     E-10/E-11/E-13)
+                     0 elsewhere (the learned palette by default: the
+                     context model when present, item E-25, else the
+                     legacy pixel-colour-v1, items E-10/E-11/E-13)
   report.pdf         all of it in FLACA's report style, with the shares per class
   metrics.json       shares per class, run time, peak memory
 
@@ -223,8 +232,9 @@ def dino_condition_labels(rgb, model=None, feats=None):
     Returns (labels uint8 grid, proba (h, w, C) float32, classes, spec),
     or None when the model is absent/stale, or the 16 channels cannot
     be computed (no torch/weights, or the photo is shorter than one
-    518 px tile on an axis): the caller then uses the default condition
-    layer, keeping the unflagged report byte-identical.
+    518 px tile on an axis): the caller then falls back to the
+    previous default condition layer (the legacy pixel-v1 model when
+    present, else the engine).
     """
     if model is None:
         model = pixel_dino.dino_load()
@@ -455,30 +465,30 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--learned-condition", action="store_true",
-                    help="accepted for compatibility: the learned pixel "
+                    help="explicitly select the legacy learned pixel "
                          "condition model (FLACA_MODELS_DIR/pixel-v1) "
                          "plus the frozen persistence cleanup (item "
-                         "E-13) are already the default when its files "
-                         "are present (items E-9/E-11). Use "
+                         "E-13) instead of the default tiled-DINOv2 "
+                         "model (item E-25). Use "
                          "--engine-condition to force the "
                          "flaca.condition engine.")
     ap.add_argument("--learned-colour", action="store_true",
-                    help="accepted for compatibility: the learned pixel "
+                    help="explicitly select the legacy learned pixel "
                          "colour model (FLACA_MODELS_DIR/ "
-                         "pixel-colour-v1) is already the default when "
-                         "its files are present (items E-10/E-11). Use "
+                         "pixel-colour-v1) instead of the default "
+                         "multiscale-context palette (item E-25). Use "
                          "--engine-colour to force the scene-aware "
                          "engine classes.")
     ap.add_argument("--engine-condition", action="store_true",
                     help="ablation switch (item E-11): force the "
                          "flaca.condition engine for 03 and "
                          "labels/condition.png even when the learned "
-                         "pixel-v1 model files are present")
+                         "condition model files are present")
     ap.add_argument("--engine-colour", action="store_true",
                     help="ablation switch (item E-11): force the "
                          "scene-aware colour classes for 02 and "
                          "labels/colour.png even when the learned "
-                         "pixel-colour-v1 model files are present")
+                         "colour model files are present")
     ap.add_argument("--tomato-colour", action="store_true",
                     help="opt-in (item E-16): the ToMATo-discovered "
                          "palette (FLACA_MODELS_DIR/ "
@@ -487,20 +497,20 @@ def main():
                          "model files this falls back to the "
                          "default colour layer")
     ap.add_argument("--dino-condition", action="store_true",
-                    help="opt-in (item E-17): the tiled-DINOv2 "
+                    help="accepted for compatibility: the tiled-DINOv2 "
                          "condition model (FLACA_MODELS_DIR/ "
                          "pixel-dino-v1, 43 pixel features + 16 "
-                         "streamed PCA channels) with the same "
-                         "frozen persistence cleanup as the default "
-                         "learned condition; the existing "
-                         "pixel-colour-v1 palette is applied only "
-                         "after the adopted dino condition. Without "
-                         "the model files, or when the 16 channels "
-                         "cannot be computed (no torch/weights, or "
-                         "the photo is shorter than one 518 px "
-                         "tile), this falls back to the default "
-                         "condition layer and the unflagged report "
-                         "stays byte-identical")
+                         "streamed PCA channels) with the same frozen "
+                         "persistence cleanup as the legacy learned "
+                         "condition is already the default when its "
+                         "files are present (item E-25). Use "
+                         "--learned-condition for the legacy pixel-v1 "
+                         "model, --engine-condition for the engine. "
+                         "Without the model files, or when the 16 "
+                         "channels cannot be computed (no "
+                         "torch/weights, or the photo is shorter than "
+                         "one 518 px tile), this falls back to the "
+                         "previous default condition layer")
     ap.add_argument("--fusion-condition", action="store_true",
                     help="opt-in (item E-20): the stacked-"
                          "generalization fusion of the two condition "
@@ -512,14 +522,14 @@ def main():
                          "from the existing all-TRAIN base models "
                          "(pinned byte-identical by the fusion "
                          "spec), with the same frozen persistence "
-                         "cleanup as the default learned condition "
-                         "and the unchanged pixel-colour-v1 palette. "
-                         "without the fusion model, a pinned base "
+                         "cleanup as the legacy learned condition "
+                         "and the unchanged default colour layer. "
+                         "Without the fusion model, a pinned base "
                          "model that is absent/stale, or when the 16 "
                          "tiled DINO channels cannot be computed, "
                          "this falls back to the default condition "
-                         "layer and the unflagged report stays "
-                         "byte-identical")
+                         "layer (pixel-dino-v1 when it can run, "
+                         "item E-25)")
     ap.add_argument("--autocontext-condition", action="store_true",
                     help="opt-in (item E-22): the learned spatial "
                          "auto-context condition model (FLACA_"
@@ -537,26 +547,32 @@ def main():
                          "the existing all-TRAIN base models (pinned "
                          "byte-identical by the auto-context spec), "
                          "with the same frozen persistence cleanup "
-                         "as the default learned condition. Takes "
+                         "as the legacy learned condition. Takes "
                          "precedence over --fusion-condition when "
                          "both are given. Without the auto-context "
                          "model, a pinned base model that is "
                          "absent/stale, or when the 16 tiled DINO "
                          "channels cannot be computed, this falls "
-                         "back to the next condition layer and the "
-                         "unflagged report stays byte-identical")
+                         "back to the next condition layer in the "
+                         "chain (fusion, then the default "
+                         "pixel-dino-v1, item E-25)")
     ap.add_argument("--context-colour", action="store_true",
-                    help="opt-in (item E-18): the multiscale-context "
-                         "colour model (FLACA_MODELS_DIR/ "
+                    help="accepted for compatibility: the "
+                         "multiscale-context colour model "
+                         "(FLACA_MODELS_DIR/ "
                          "pixel-colour-context-v1, the 43 pixel "
                          "features + 6 neighbourhood colour means) on "
                          "the adopted condition's intact paint, with "
-                         "the same frozen tau-2 colour cleanup. The "
-                         "condition layer is unchanged, so "
-                         "labels/condition.png is byte-identical to "
-                         "the default report. Without the model "
+                         "the same frozen tau-2 colour cleanup, is "
+                         "already the default when its files are "
+                         "present (item E-25). Use --learned-colour "
+                         "for the legacy pixel-colour-v1 palette, "
+                         "--engine-colour for the scene-aware "
+                         "classes. The condition layer is unchanged, "
+                         "so labels/condition.png is byte-identical "
+                         "to the default report. Without the model "
                          "files, or when they are stale, this falls "
-                         "back to the default colour layer")
+                         "back to the previous default colour layer")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -572,8 +588,8 @@ def main():
 
     # scene step (flaca.scene): the wall mask, per-region classes and the
     # painted bands. 02_colors.png is rendered after the label step: the
-    # learned palette (item E-10) replaces the scene's per-region classes
-    # when --learned-colour is on
+    # learned palette (the context model by default, item E-25, else the
+    # legacy pixel-colour-v1) replaces the scene's per-region classes
     t0 = time.perf_counter()
     res = scene.scene_map(rgb)
     metrics["colors"] = [{"label": c.label, "name": c.name, "hex": c.hex, "munsell": c.munsell,
@@ -611,19 +627,25 @@ def main():
     save_map(out / "02_scene.png", np.asarray(cmap_img), legend,
              f"Scene regions ({res.model}, k={res.k}); excluded regions are not counted in the paint percentages")
 
-    # 03 condition + labels: the learned pixel model by default (items
-    # E-9/E-11, the planner-authorized flip of the validated 0.729
-    # holdout run) when its files are present (FLACA_MODELS_DIR/pixel-
-    # v1), with the full-frame probabilities cleaned at the frozen
-    # persistence scales (flaca.topology, item E-13); --engine-
-    # condition forces the paint-loss-per-band engine (flaca.condition),
-    # reusing the scene step. Any absent, stale or unreadable model or
-    # feature spec falls back to the engine. The colour layer
-    # (FLACA_MODELS_DIR/pixel-colour-v1) is adopted the same way; with
-    # BOTH models present its full-frame UNZEROED probabilities are
-    # cleaned too, and colour 0 is applied only after the cleaned
-    # condition mask is final (item E-13). The 43-feature stack is
-    # computed once and shared.
+    # 03 condition + labels: the condition layer by default (item E-25,
+    # promoting the scored E-19 combination to the no-flags report) is
+    # the tiled-DINOv2 model (FLACA_MODELS_DIR/pixel-dino-v1, item
+    # E-17) when its files are present and its 16 channels can be
+    # computed, with the full-frame probabilities cleaned at the frozen
+    # persistence scales (flaca.topology, item E-13); --learned-
+    # condition forces the legacy learned pixel model (FLACA_MODELS_DIR/
+    # pixel-v1, items E-9/E-11/E-13), --engine-condition the
+    # paint-loss-per-band engine (flaca.condition), reusing the scene
+    # step. Any absent, stale or unreadable model or feature spec, or a
+    # photo too small to tile, falls back to the next layer down to
+    # the engine. The colour layer is promoted the same way (item
+    # E-25): the multiscale-context palette (FLACA_MODELS_DIR/
+    # pixel-colour-context-v1, item E-18) by default, --learned-colour
+    # the legacy pixel-colour-v1 (items E-10/E-11/E-13), --engine-
+    # colour the scene classes; each learned colour layer cleans its
+    # full-frame UNZEROED probabilities and applies colour 0 only
+    # after the cleaned condition mask is final (item E-13). The
+    # 43-feature stack is computed once and shared.
     t0 = time.perf_counter()
     cond_res = None
     cond_lab, lspec = None, None
@@ -636,21 +658,22 @@ def main():
     topo_components = None
     # each layer decides independently from its own model files:
     # present, compatible and loadable -> learned + cleanup; absent,
-    # stale or corrupt -> the engine (or the --engine-* switch). Each
-    # model is loaded at most once here and reused below (review
-    # E-11-1 F2). The opt-in --dino-condition (item E-17) takes
-    # precedence over the default learned condition: the tiled-DINOv2
-    # 59-feature model with the same frozen cleanup; if its 16 channels
-    # cannot be computed it falls back to the next layer, so the
-    # unflagged report stays byte-identical.
+    # stale or corrupt -> the next layer down to the engine (or the
+    # --engine-* switch). Each model is loaded at most once here and
+    # reused below (review E-11-1 F2). The default condition layer
+    # (item E-25) is the tiled-DINOv2 59-feature model: --learned-
+    # condition opts out of it for the legacy pixel-v1 model, and if
+    # its 16 channels cannot be computed it falls back to the next
+    # layer, so every report runs to completion.
     cond_loaded = None if args.engine_condition else pixel_model.load()
     dino_loaded = None
-    if args.dino_condition and not args.engine_condition:
+    if not args.engine_condition and not args.learned_condition:
         dino_loaded = pixel_dino.dino_load()
         if dino_loaded is None:
-            print(f"dino-condition: FLACA_MODELS_DIR/{pixel_dino.DINO_VERSION} "
-                  "is absent or stale - using the default condition layer",
-                  file=sys.stderr)
+            print(f"condition: FLACA_MODELS_DIR/{pixel_dino.DINO_VERSION} "
+                  "is absent or stale - using the previous default "
+                  "condition layer (pixel-v1 when present, else the "
+                  "engine)", file=sys.stderr)
     fusion_loaded = None
     if args.fusion_condition and not args.engine_condition:
         fusion_loaded = condition_fusion.fusion_load()
@@ -669,12 +692,13 @@ def main():
                   "condition layer", file=sys.stderr)
     colour_cmf = None if args.engine_colour else pixel_model.colour_load()
     context_loaded = None
-    if args.context_colour and not args.engine_colour:
+    if not args.engine_colour and not args.learned_colour:
         context_loaded = colour_context.context_load()
         if context_loaded is None:
-            print(f"context-colour: FLACA_MODELS_DIR/{colour_context.CONTEXT_MODEL_VERSION} "
-                  "is absent or stale - using the default colour layer",
-                  file=sys.stderr)
+            print(f"colour: FLACA_MODELS_DIR/{colour_context.CONTEXT_MODEL_VERSION} "
+                  "is absent or stale - using the previous default "
+                  "colour layer (pixel-colour-v1 when present, else "
+                  "the engine)", file=sys.stderr)
     feats = None
     td = None
     if (cond_loaded is not None or dino_loaded is not None or colour_cmf is not None
@@ -688,12 +712,15 @@ def main():
         fusion_res = None
         autocontext_res = None
         # the opt-in --autocontext-condition (item E-22) takes
-        # precedence over --fusion-condition (which itself takes
-        # precedence over --dino-condition and the default learned
-        # condition): each combines the two base models itself. On any
-        # failure (a pinned base model absent/stale, the 16 channels
-        # uncomputable) the chain falls through to the next layer, so
-        # the unflagged report stays byte-identical.
+        # precedence over --fusion-condition (item E-20), which takes
+        # precedence over the default condition layer - the tiled-
+        # DINOv2 model (item E-25) when not opted out with
+        # --learned-condition - and over the legacy pixel-v1 model:
+        # each of the first three combines the two base models itself.
+        # On any failure (a pinned base model absent/stale, the 16
+        # channels uncomputable, the model absent) the chain falls
+        # through to the next layer, so the report always runs to
+        # completion.
         if autocontext_loaded is not None:
             autocontext_res = autocontext_condition_labels(
                 rgb, model=autocontext_loaded,
@@ -716,10 +743,11 @@ def main():
         if autocontext_res is None and fusion_res is None and dino_loaded is not None:
             dino_res = dino_condition_labels(rgb, model=dino_loaded, feats=feats)
             if dino_res is None:
-                print("dino-condition: the 16 tiled channels could not be "
-                      "computed (torch/weights missing, or the photo is "
-                      "shorter than one 518 px tile) - using the default "
-                      "condition layer", file=sys.stderr)
+                print("condition: the 16 tiled DINOv2 channels could not "
+                      "be computed (torch/weights missing, or the "
+                      "photo is shorter than one 518 px tile) - using "
+                      "the previous default condition layer (pixel-v1 "
+                      "when present, else the engine)", file=sys.stderr)
         if autocontext_res is not None:
             cond_lab, cond_proba, cond_classes, lspec = autocontext_res
             cond_is_autocontext = True
@@ -878,13 +906,15 @@ def main():
                 topo_components["colour"] = [topology.per_class_components(assign),
                                              topology.per_class_components(tomato_full)]
         elif context_loaded is not None and cond_proba is not None:
-            # item E-18: the 49-feature multiscale-context palette
+            # the default colour layer (item E-25, promoted from the
+            # E-18 opt-in): the 49-feature multiscale-context palette
             # (the unchanged 43 flaca.pixel_features + 6 neighbourhood
             # colour means, flaca.colour_context), cleaned at the
             # unchanged frozen tau, colour 0 only off the cleaned
-            # condition's intact paint. The condition layer is untouched,
-            # so labels/condition.png is byte-identical to the default
-            # report (the item's guarantee).
+            # condition's intact paint. The condition layer is
+            # untouched, so labels/condition.png is byte-identical to
+            # the report with the same condition layer and
+            # --learned-colour.
             clf_x, xspec = context_loaded
             h_x, w_x = rgb.shape[:2]
             with tempfile.TemporaryDirectory(prefix="flaca_ctx_") as ctxd:
