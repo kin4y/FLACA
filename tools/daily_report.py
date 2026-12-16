@@ -332,6 +332,87 @@ def fusion_condition_labels(rgb, model=None, feats=None, cond_model=None, dino_m
     return labels, proba, classes, fspec
 
 
+def stain_fusion_condition_labels(rgb, model=None, feats=None, cond_model=None, dino_model=None):
+    """The stain-gated fusion condition labels (item E-26): the two
+    EXISTING pinned models are each inferred ONCE - pixel-dino-v1's
+    four-class probabilities (the DINO base) and the E-20 fused
+    probabilities (the pixel-v1 + pixel-dino-v1 channels through the
+    condition-fusion-v1 meta, whose spec pins both bases
+    byte-identical) - and then ONLY the DINO grid's stain/deposit
+    channel is replaced by the fused grid's stain channel
+    (flaca.condition_fusion.stain_fuse), which renormalizes every row
+    and keeps DINO's relative intact / loss / not-mural probabilities.
+    The hypothesis: the full E-20 fusion's demonstrated stain residual
+    (0.617 holdout IoU) applied to one probability channel may recover
+    the black plastic / rust deposits without the all-class meta
+    decision's cost to DINO's worn-paint and frieze boundaries (loss
+    0.916). The result is cleaned with the SAME frozen persistence
+    scale as the default learned condition (topology.TAU_CONDITION).
+    The colour layer is untouched: the unchanged default palette
+    (pixel-colour-context-v1, item E-25) applies only after this
+    adopted condition.
+
+    model: a loaded (meta classifier, spec) pair from
+    condition_fusion.fusion_load(); loaded here when None.
+    cond_model / dino_model: the loaded base models, reused from the
+    report's own loads when given (load once). The DINO base's
+    probability grid is computed once and serves BOTH as the grid whose
+    stain channel is replaced and as the fusion's second channel, so
+    the base inference counts are the dino run's plus exactly the
+    pixel and meta inferences the fused probabilities need.
+    feats: a shared (h, w, 43) feature stack, computed in a temp
+    memmap when None and reused by the colour layer.
+
+    Returns (labels uint8 grid, proba (h, w, 4) float32, classes,
+    spec), or None when the fusion model is absent/stale, a pinned
+    base model is absent or stale, a base model's classes are not 1-4
+    in order, or the 16 tiled DINO channels cannot be computed (no
+    torch/weights, photo shorter than one 518 px tile): the caller
+    then uses the next condition layer, keeping the unflagged report
+    byte-identical.
+    """
+    if model is None:
+        model = condition_fusion.fusion_load()
+    if model is None:
+        return None
+    meta, fspec = model
+    if cond_model is None:
+        cond_model = pixel_model.load()
+    if dino_model is None:
+        dino_model = pixel_dino.dino_load()
+    if cond_model is None or dino_model is None:
+        return None
+    clf_p, _ = cond_model
+    clf_d, dspec = dino_model
+    if feats is None:
+        with tempfile.TemporaryDirectory(prefix="flaca_pixel_") as td:
+            feat_path = os.path.join(td, "features.mmap")
+            pixel_features.write_features_mmap(rgb, feat_path)
+            feats = pixel_features.read_features(feat_path, rgb.shape[:2])
+    h, w = rgb.shape[:2]
+    if h < pixel_dino.TILE or w < pixel_dino.TILE:
+        return None
+    if (list(np.asarray(clf_p.classes_).tolist()) != list(condition_fusion.META_CLASSES)
+            or list(np.asarray(clf_d.classes_).tolist()) != list(condition_fusion.META_CLASSES)):
+        return None
+    p1 = pixel_model.predict_proba_rows(clf_p, feats, list(condition_fusion.META_CLASSES))
+    d = dspec["dino"]
+    pca_mean = np.asarray(d["pca_mean"], np.float64)
+    pca_comp = np.asarray(d["pca_components"], np.float64)
+    with tempfile.TemporaryDirectory(prefix="flaca_dino_") as td:
+        dino_path = os.path.join(td, "dino.mmap")
+        if pixel_dino.compute_dino_channels(rgb, pca_mean, pca_comp, dino_path) is None:
+            return None
+        dino_stack = pixel_dino.read_dino(dino_path, (h, w))
+        p2 = pixel_dino.predict_proba_rows(clf_d, feats, dino_stack,
+                                           list(condition_fusion.META_CLASSES))
+    p_fused = condition_fusion.predict_proba_rows(meta, p1, p2)
+    proba = condition_fusion.stain_fuse(p2, p_fused)
+    classes = [int(c) for c in condition_fusion.META_CLASSES]
+    labels = topology.clean_layer(proba, classes, topology.TAU_CONDITION).astype(np.uint8)
+    return labels, proba, classes, fspec
+
+
 def autocontext_condition_labels(rgb, model=None, feats=None, cond_model=None, dino_model=None):
     """The learned spatial auto-context condition labels (item E-22):
     the existing all-TRAIN base models (pixel-v1 and pixel-dino-v1,
@@ -556,6 +637,37 @@ def main():
                          "back to the next condition layer in the "
                          "chain (fusion, then the default "
                          "pixel-dino-v1, item E-25)")
+    ap.add_argument("--stain-fusion-condition", action="store_true",
+                    help="opt-in experiment (item E-26): the "
+                         "stain-gated fusion. The existing pinned "
+                         "models are each inferred once - the "
+                         "tiled-DINOv2 base (FLACA_MODELS_DIR/"
+                         "pixel-dino-v1) four-class probabilities "
+                         "and the E-20 fused probabilities "
+                         "(FLACA_MODELS_DIR/condition-fusion-v1 "
+                         "meta over the pixel-v1 + pixel-dino-v1 "
+                         "channels, bases pinned byte-identical) - "
+                         "and ONLY the DINO grid's stain/deposit "
+                         "channel is replaced by the fused "
+                         "stain/deposit channel, with every row "
+                         "renormalized so DINO's relative intact / "
+                         "loss / not-mural probabilities are "
+                         "preserved (flaca."
+                         "condition_fusion.stain_fuse). The result "
+                         "is cleaned with the same frozen "
+                         "persistence cleanup as the default "
+                         "learned condition; the colour layer is "
+                         "the unchanged default palette on the "
+                         "adopted condition. Takes precedence "
+                         "over --autocontext-condition, "
+                         "--fusion-condition and the default "
+                         "condition layer. Without the fusion "
+                         "model, a pinned base model that is "
+                         "absent/stale, or when the 16 tiled DINO "
+                         "channels cannot be computed, this falls "
+                         "back to the next condition layer in the "
+                         "chain (auto-context, fusion, then the "
+                         "default pixel-dino-v1, item E-25)")
     ap.add_argument("--context-colour", action="store_true",
                     help="accepted for compatibility: the "
                          "multiscale-context colour model "
@@ -654,6 +766,7 @@ def main():
     cond_is_dino = False
     cond_is_fusion = False
     cond_is_autocontext = False
+    cond_is_stain = False
     cond_part = "engine"
     topo_components = None
     # each layer decides independently from its own model files:
@@ -690,6 +803,14 @@ def main():
                   f"{condition_autocontext.AUTOCONTEXT_VERSION} is absent or "
                   "stale (or a pinned base model changed) - using the next "
                   "condition layer", file=sys.stderr)
+    stain_loaded = None
+    if args.stain_fusion_condition and not args.engine_condition:
+        stain_loaded = condition_fusion.fusion_load()
+        if stain_loaded is None:
+            print(f"stain-fusion-condition: FLACA_MODELS_DIR/"
+                  f"{condition_fusion.FUSION_VERSION} is absent or stale "
+                  "(or a pinned base model changed) - using the next "
+                  "condition layer", file=sys.stderr)
     colour_cmf = None if args.engine_colour else pixel_model.colour_load()
     context_loaded = None
     if not args.engine_colour and not args.learned_colour:
@@ -711,17 +832,30 @@ def main():
         dino_res = None
         fusion_res = None
         autocontext_res = None
-        # the opt-in --autocontext-condition (item E-22) takes
-        # precedence over --fusion-condition (item E-20), which takes
-        # precedence over the default condition layer - the tiled-
-        # DINOv2 model (item E-25) when not opted out with
+        stain_res = None
+        # The opt-in --stain-fusion-condition (item E-26) takes
+        # precedence over --autocontext-condition (item E-22), which
+        # takes precedence over --fusion-condition (item E-20), which
+        # takes precedence over the default condition layer - the
+        # tiled-DINOv2 model (item E-25) when not opted out with
         # --learned-condition - and over the legacy pixel-v1 model:
-        # each of the first three combines the two base models itself.
+        # the first three combine the two base models themselves (the
+        # stain-gated path computes each base's probabilities once
+        # and replaces only DINO's stain channel with the fused one).
         # On any failure (a pinned base model absent/stale, the 16
         # channels uncomputable, the model absent) the chain falls
         # through to the next layer, so the report always runs to
         # completion.
-        if autocontext_loaded is not None:
+        if stain_loaded is not None:
+            stain_res = stain_fusion_condition_labels(
+                rgb, model=stain_loaded,
+                feats=feats, cond_model=cond_loaded, dino_model=dino_loaded)
+            if stain_res is None:
+                print("stain-fusion-condition: a pinned base model is "
+                      "absent or stale, or the 16 tiled channels could "
+                      "not be computed - using the next condition layer",
+                      file=sys.stderr)
+        if stain_res is None and autocontext_loaded is not None:
             autocontext_res = autocontext_condition_labels(
                 rgb, model=autocontext_loaded,
                 feats=feats, cond_model=cond_loaded, dino_model=dino_loaded)
@@ -730,7 +864,7 @@ def main():
                       "absent or stale, or the 16 tiled channels could "
                       "not be computed - using the next condition layer",
                       file=sys.stderr)
-        if autocontext_res is None and fusion_loaded is not None:
+        if stain_res is None and autocontext_res is None and fusion_loaded is not None:
             fusion_res = fusion_condition_labels(rgb, model=fusion_loaded,
                                                  feats=feats,
                                                  cond_model=cond_loaded,
@@ -740,7 +874,8 @@ def main():
                       "or stale, or the 16 tiled channels could not be "
                       "computed - using the default condition layer",
                       file=sys.stderr)
-        if autocontext_res is None and fusion_res is None and dino_loaded is not None:
+        if (stain_res is None and autocontext_res is None and fusion_res is None
+                and dino_loaded is not None):
             dino_res = dino_condition_labels(rgb, model=dino_loaded, feats=feats)
             if dino_res is None:
                 print("condition: the 16 tiled DINOv2 channels could not "
@@ -748,7 +883,13 @@ def main():
                       "photo is shorter than one 518 px tile) - using "
                       "the previous default condition layer (pixel-v1 "
                       "when present, else the engine)", file=sys.stderr)
-        if autocontext_res is not None:
+        if stain_res is not None:
+            cond_lab, cond_proba, cond_classes, lspec = stain_res
+            cond_is_stain = True
+            cond_part = (f"stain-fusion (DINO probabilities with the fused "
+                         f"stain/deposit channel, condition-fusion-v1) + "
+                         f"cleanup tau {topology.TAU_CONDITION:g}")
+        elif autocontext_res is not None:
             cond_lab, cond_proba, cond_classes, lspec = autocontext_res
             cond_is_autocontext = True
             cond_part = (f"condition-autocontext-v1 (meta logreg over the "
@@ -776,7 +917,17 @@ def main():
             topo_components = {"condition": [topology.per_class_components(cond_argmax),
                                               topology.per_class_components(cond_lab)]}
             tint, cond_shares = learned_condition_render(rgb, cond_lab, dh, dw)
-            if cond_is_autocontext:
+            if cond_is_stain:
+                cond_title = (f"Condition (stain-gated fusion: DINO class "
+                              f"probabilities with the fused stain/deposit "
+                              f"channel + persistence cleanup tau "
+                              f"{topology.TAU_CONDITION:g}): % of the frame")
+                cond_model = (f"stain-gated fusion (pixel-dino-v1 "
+                              f"probabilities with the condition-fusion-v1 "
+                              f"fused stain/deposit channel, bases pinned "
+                              f"byte-identical) + persistence cleanup "
+                              f"(tau {topology.TAU_CONDITION:g})")
+            elif cond_is_autocontext:
                 cond_title = (f"Condition (learned spatial auto-context, "
                               f"meta logreg seed {condition_autocontext.SEED}, C "
                               f"{condition_autocontext.META_C:g} over the "
@@ -1087,7 +1238,33 @@ def main():
     pdf.heading(f"Daily report · {time.strftime('%Y-%m-%d')}")
     pdf.para(f"Photo: {metrics['image']} ({W} x {H} px). Engine: {metrics['engine']}. "
              f"Run time {metrics['seconds_total']} s, peak memory {metrics['peak_memory_mb']:.0f} MB.")
-    if cond_is_autocontext:
+    if cond_is_stain:
+        cond_sentence = (f"The condition map (03, labels/condition.png) is the "
+                         f"stain-gated fusion experiment (flaca.condition_fusion."
+                         f"stain_fuse, item E-26): the two existing pinned models "
+                         f"are each inferred once - the tiled-DINOv2 base "
+                         f"(flaca.pixel_dino, 43 + 16 tiled DINOv2 "
+                         f"channels) and the E-20 stacked fusion "
+                         f"(condition-fusion-v1: one fixed class-balanced "
+                         f"logistic meta-classifier over the eight probability "
+                         f"channels of pixel-v1 and pixel-dino-v1, both bases "
+                         f"pinned byte-identical by sha256) - and ONLY the "
+                         f"DINO grid's stain/deposit channel is replaced by "
+                         f"the fused grid's stain/deposit channel, every row "
+                         f"renormalized so DINO's relative intact / loss / "
+                         f"not-mural probabilities are preserved. The fused "
+                         f"stain channel is the residual the full E-20 fusion "
+                         f"demonstrated (0.617 holdout IoU vs 0.473 for the "
+                         f"DINO base alone); restricting it to one channel is "
+                         f"the hypothesis under test. Its full-frame "
+                         f"probabilities are cleaned with the same frozen "
+                         f"persistence scale (flaca.topology, tau "
+                         f"{topology.TAU_CONDITION:g}); without the fusion "
+                         f"model, or when a pinned base model is no longer "
+                         f"byte-identical or the 16 channels cannot be "
+                         f"computed, the next condition layer takes over. "
+                         f"Class 4 marks the stucco-lost zones (not mural).")
+    elif cond_is_autocontext:
         cond_sentence = (f"The condition map (03, labels/condition.png) is the learned "
                          f"spatial auto-context of the two condition models (flaca."
                          f"condition_autocontext, item E-22): one fixed class-balanced "
