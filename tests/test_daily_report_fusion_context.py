@@ -277,18 +277,31 @@ def test_combined_flags_fusion_condition_and_context_colour(tmp_path, monkeypatc
     assert ((colour > 0) & (cond_b != 1)).sum() == 0
     assert ((cond_b == 1) & (colour == 0)).sum() == 0
 
-    # and without the flag, the unchanged pixel-colour-v1 palette is
-    # what the fusion-alone run carries on the same fused mask
+    # with E-25 the context palette is the no-flags colour default, so
+    # the fusion-alone run already carries it: condition AND colour
+    # byte-identical to the both-flags run
+    assert metrics_f["labels_model"] == metrics["labels_model"]
+    assert "pixel-colour-context-v1" in metrics_f["labels_model"]
+    assert _label_bytes(str(tmp_path / "fusion")) == _label_bytes(str(tmp_path / "both"))
+
+    # the unchanged 43-feature pixel-colour-v1 palette is selected
+    # explicitly with --learned-colour, on the same fused mask
+    metrics_l = _run_report(photo, str(tmp_path / "legacy"), monkeypatch,
+                            extra=("--fusion-condition", "--learned-colour"))
+    assert metrics_l["labels_model"].startswith("condition-fusion-v1")
+    assert "pixel-colour-v1" in metrics_l["labels_model"]
+    assert "pixel-colour-context-v1" not in metrics_l["labels_model"]
     clf_k, _ = pm.colour_load()
     proba_k = pm.predict_proba_rows(clf_k, feats, clf_k.classes_)
     want_full_k = topology.clean_layer(
         proba_k, [int(c) for c in clf_k.classes_], topology.TAU_COLOUR,
         unknown="argmax").astype(np.uint8)
     want_k = np.where(cond_f == 1, want_full_k, 0).astype(np.uint8)
-    colour_f = np.array(Image.open(os.path.join(str(tmp_path / "fusion"), "labels", "colour.png")))
-    assert np.array_equal(colour_f, want_k)
-    assert "pixel-colour-v1" in metrics_f["labels_model"]
-    assert "context" not in metrics_f["labels_model"]
+    colour_l = np.array(Image.open(os.path.join(str(tmp_path / "legacy"), "labels", "colour.png")))
+    assert np.array_equal(colour_l, want_k)
+    # --learned-colour must not touch the condition layer
+    assert (open(os.path.join(str(tmp_path / "fusion"), "labels", "condition.png"), "rb").read()
+            == open(os.path.join(str(tmp_path / "legacy"), "labels", "condition.png"), "rb").read())
     features.reset()
 
 

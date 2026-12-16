@@ -371,11 +371,18 @@ def test_autocontext_composes_with_context_colour(tmp_path, monkeypatch):
     assert metrics["colour_model"]["n_features"] == cc.N_FEATURES
     assert metrics["colour_model"]["cleanup_tau"] == topology.TAU_COLOUR
     assert metrics["topology"]["tau_condition"] == topology.TAU_CONDITION
-    # the autocontext-alone run carries the unchanged pixel-colour-v1
-    # palette on the same auto-context mask
-    assert metrics_a["labels_model"].startswith("condition-autocontext-v1")
-    assert "pixel-colour-v1" in metrics_a["labels_model"]
-    assert "pixel-colour-context-v1" not in metrics_a["labels_model"]
+    # with E-25 the context palette is the no-flags colour default, so
+    # the autocontext-alone run already carries it (byte-identical to
+    # the both-flags run); the unchanged pixel-colour-v1 palette is
+    # selected explicitly with --learned-colour
+    assert metrics_a["labels_model"] == metrics["labels_model"]
+    assert "pixel-colour-context-v1" in metrics_a["labels_model"]
+    assert _report_bytes(tmp_path / "alone") == _report_bytes(tmp_path / "both")
+    metrics_l = _run_report(photo, str(tmp_path / "legacy"), monkeypatch,
+                            extra=("--autocontext-condition", "--learned-colour"))
+    assert metrics_l["labels_model"].startswith("condition-autocontext-v1")
+    assert "pixel-colour-v1" in metrics_l["labels_model"]
+    assert "pixel-colour-context-v1" not in metrics_l["labels_model"]
 
     # the condition source stays the auto-context: the contract grid
     # AND the rendered 03 are byte-identical to the autocontext-alone
